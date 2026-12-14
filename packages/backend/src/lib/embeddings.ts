@@ -90,7 +90,7 @@ function importanceBoost(data: unknown): number {
 export async function recallRecords(
   prisma: PrismaClient,
   cfg: EmbeddingsConfig,
-  params: { workspaceId: string; query: string; collectionIds?: string[]; limit?: number; since?: string; until?: string; backfill?: boolean; maxRecords?: number; minScore?: number; memoryRank?: boolean },
+  params: { workspaceId: string; query: string; collectionIds?: string[]; limit?: number; since?: string; until?: string; backfill?: boolean; maxRecords?: number; minScore?: number; memoryRank?: boolean; excludeCode?: boolean },
 ): Promise<RecallHit[]> {
   const { workspaceId, query } = params
   const limit = params.limit ?? 10
@@ -104,10 +104,11 @@ export async function recallRecords(
   const dateWhere = (params.since || params.until)
     ? { createdAt: { ...(params.since ? { gte: new Date(params.since) } : {}), ...(params.until ? { lte: new Date(params.until) } : {}) } }
     : {}
-  const records = await prisma.collectionRecord.findMany({ where: { collectionId: { in: colIds }, ...dateWhere }, include: { embedding: true }, take: params.maxRecords ?? 4000 })
+  const records = await prisma.collectionRecord.findMany({ where: { collectionId: { in: colIds }, ...dateWhere }, include: { embedding: true }, ...(params.memoryRank ? { orderBy: { updatedAt: 'desc' as const } } : {}), take: params.maxRecords ?? 4000 })
   if (!records.length) return []
 
-  const missing = backfill ? records.filter((r) => !r.embedding) : []
+  const activeRecords = records.filter(r => !params.excludeCode || !String((r.data as Record<string, unknown>)?.topic ?? '').startsWith('code:'))
+  const missing = backfill ? activeRecords.filter((r) => !r.embedding) : []
   if (missing.length) {
     const vecs = await embed(missing.map((r) => recordText(r.data)), cfg)
     if (vecs) {
@@ -130,8 +131,8 @@ export async function recallRecords(
   // Rank by cosine, plus (for memory) gentle recency/importance nudges. The floor
   // is always on RAW cosine, so the nudges only reorder the already-relevant set.
   const rankScore = (r: (typeof records)[number], cos: number) =>
-    params.memoryRank ? cos + importanceBoost(r.data) + recencyBoost(r.createdAt) : cos
-  return records
+    params.memoryRank ? cos + importanceBoost(r.data) + recencyBoost(r.updatedAt) : cos
+  return activeRecords
     .map((r) => ({ r, score: r.embedding ? cosine(qv, (r.embedding.vector as number[])) : -1 }))
     // Never recall a memory that was superseded by a newer/contradicting one.
     .filter((x) => x.score >= floor && !(x.r.data as Record<string, unknown> | null)?._superseded)
@@ -142,7 +143,7 @@ export async function recallRecords(
 
 // Drop reserved `_`-prefixed keys (e.g. `_sec` encrypted secrets) so recall
 // results never expose secret ciphertext to the agent.
-function stripPrivate(data: unknown): unknown {
+export function stripPrivate(data: unknown): unknown {
   if (!data || typeof data !== 'object') return data
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(data as Record<string, unknown>)) if (!k.startsWith('_')) out[k] = v

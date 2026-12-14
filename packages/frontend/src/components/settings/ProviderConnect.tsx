@@ -5,6 +5,7 @@ import { taskBenchmark, compareBenchmark } from '@/lib/modelBenchmarks'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n/useT'
 import { Loader2, Check, RotateCcw, Pencil } from 'lucide-react'
+import { workerFilters, type WorkerField } from '@/lib/workerProfiles'
 
 export interface ModelOpt { id: string; label: string }
 
@@ -43,6 +44,7 @@ export function ProviderConnect({
   save,
   reset,
   modelCatalog,
+  workerSlot,
 }: {
   title: string
   providers: readonly string[]
@@ -59,12 +61,13 @@ export function ProviderConnect({
   reset?: () => Promise<void>
   /** OpenRouter metadata only: never substitute its prices for direct-provider prices. */
   modelCatalog?: readonly FilterableModel[]
+  workerSlot?: WorkerField
 }) {
   const t = useT().settings.connect
   const c = useT().admin.catalog
-  const [filters, setFilters] = useState(emptyModelFilters)
+  const [filters, setFilters] = useState(() => workerSlot ? workerFilters(workerSlot) : emptyModelFilters())
   const [search, setSearch] = useState('')
-  const [modelSort, setModelSort] = useState('name')
+  const [modelSort, setModelSort] = useState(workerSlot ? 'quality' : 'name')
   // A key is what proves a HOSTED provider is set up. One that needs none —
   // the in-stack embedder, ollama, pollinations — is configured as soon as it
   // has a model; requiring a key kept its card permanently «unconfigured».

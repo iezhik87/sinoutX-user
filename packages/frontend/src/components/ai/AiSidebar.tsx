@@ -1,3 +1,4 @@
+import type { MemoryContext } from '@/api/client'
 import { useState, useRef, useEffect, useCallback } from 'react'
 import {
   X, Send, Sparkles, RotateCcw, CheckCircle2, AlertCircle,
@@ -25,6 +26,7 @@ interface ToolCallItem {
 }
 
 interface Message {
+  memory?: MemoryContext
   id: string
   role: 'user' | 'assistant'
   content: string
@@ -36,6 +38,8 @@ interface Message {
 }
 
 interface AiSidebarProps {
+  onBusyChange?: (busy: boolean) => void
+  homeRequest?: { text: string }
   open: boolean
   onClose: () => void
   context: AiContext
@@ -193,17 +197,18 @@ function toolLabel(tool: string, lang: Language): string {
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export function AiSidebar({ open, onClose, context, initialTemplate, initialTemplateName, initialPrompt, initialInstructions, initialGenTasks, initialGenNotes, onWidthChange, fullScreen }: AiSidebarProps) {
+export function AiSidebar({ onBusyChange, homeRequest, open, onClose, context, initialTemplate, initialTemplateName, initialPrompt, initialInstructions, initialGenTasks, initialGenNotes, onWidthChange, fullScreen }: AiSidebarProps) {
   const { language } = useLanguageStore()
   const [messages, setMessages] = useState<Message[]>(() => [
     { id: 'welcome', role: 'assistant', content: getWelcome(language) },
   ])
   const [input, setInput] = useState('')
   const [isLoading, setIsLoading] = useState(false)
+  useEffect(() => onBusyChange?.(isLoading), [isLoading, onBusyChange])
   const [selectedTemplate, setSelectedTemplate] = useState<ProjectTemplate | undefined>(initialTemplate)
   const [customTemplateName, setCustomTemplateName] = useState<string | undefined>(initialTemplateName)
   const [customInstructions, setCustomInstructions] = useState<string | undefined>(initialInstructions)
-  const [genTasks, setGenTasks] = useState<boolean>(initialGenTasks ?? true)
+  const [genTasks, setGenTasks] = useState<boolean>(initialGenTasks ?? false)
   const [genNotes, setGenNotes] = useState<boolean>(initialGenNotes ?? true)
   const [scopeLocked, setScopeLocked] = useState(false)
 
@@ -221,6 +226,7 @@ export function AiSidebar({ open, onClose, context, initialTemplate, initialTemp
     staleTime: 5000,
   })
 
+  const qc = useQueryClient()
   // Save completed exchange (user + assistant) to current conversation
   const saveExchange = useCallback(async (userContent: string, assistantContent: string, toolCallItems: ToolCallItem[]) => {
     if (!context.workspaceId) {
@@ -250,10 +256,11 @@ export function AiSidebar({ open, onClose, context, initialTemplate, initialTemp
       msgs.push({ role: 'assistant', content: assistantContent })
       await aiConversationApi.addMessages(id, msgs)
       refetchConversations()
+      if (toolCallItems.length) void qc.invalidateQueries({ queryKey: ['dashboard-stats', context.workspaceId] })
     } catch (err) {
       console.error('[AiSidebar] saveExchange failed:', err)
     }
-  }, [context.workspaceId, context.projectId, refetchConversations])
+  }, [context.workspaceId, context.projectId, refetchConversations, qc])
 
   // Load a past conversation
   const loadConversation = useCallback(async (convId: string) => {
@@ -287,7 +294,7 @@ export function AiSidebar({ open, onClose, context, initialTemplate, initialTemp
     if (initialTemplateName !== undefined) setCustomTemplateName(initialTemplateName)
     if (open && initialPrompt) setInput(initialPrompt)
     if (open && initialInstructions !== undefined) setCustomInstructions(initialInstructions)
-    if (open) { setGenTasks(initialGenTasks ?? true); setGenNotes(initialGenNotes ?? true) }
+    if (open) { setGenTasks(initialGenTasks ?? false); setGenNotes(initialGenNotes ?? true) }
     // Opening for a template/prompt (e.g. project creation) starts a FRESH chat
     // instead of appending generation to whatever conversation was open.
     if (open && (initialTemplate || initialPrompt)) {
@@ -305,7 +312,6 @@ export function AiSidebar({ open, onClose, context, initialTemplate, initialTemp
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)
   const streamContentRef = useRef('')
   const streamToolCallsRef = useRef<ToolCallItem[]>([])
-  const qc = useQueryClient()
 
   // ── Voice input ───────────────────────────────────────────────────────────────
   const [isRecording, setIsRecording] = useState(false)
@@ -471,13 +477,15 @@ export function AiSidebar({ open, onClose, context, initialTemplate, initialTemp
           userLanguage: language,
           projectTemplate: selectedTemplate,
           projectTemplateInstructions: selectedTemplate === 'custom' ? customInstructions : undefined,
-          genTasks,
+          genTasks: selectedTemplate ? genTasks : undefined,
           genNotes,
           scopeProjectId: scopeLocked && context.projectId ? context.projectId : undefined,
           scopeProjectName: scopeLocked && context.projectId ? (context.projectName ?? undefined) : undefined,
         },
         (event) => {
-          if (event.type === 'text' && event.text) {
+          if (event.type === 'memory_context' && event.memory) {
+            setMessages(prev => prev.map(m => m.id === assistantId ? { ...m, memory: event.memory } : m))
+          } else if (event.type === 'text' && event.text) {
             streamContentRef.current += event.text
             setMessages((prev: Message[]) =>
               prev.map((m: Message) =>
@@ -589,7 +597,33 @@ export function AiSidebar({ open, onClose, context, initialTemplate, initialTemp
     } finally {
       setIsLoading(false)
     }
-  }, [input, isLoading, messages, context, language, selectedTemplate, customInstructions, qc, saveExchange])
+  }, [input, isLoading, messages, context, language, selectedTemplate, customInstructions, genTasks, genNotes, qc, saveExchange, scopeLocked])
+
+  // Only a direct submission from Home can start a fresh chat and send automatically.
+  const handled = useRef<AiSidebarProps['homeRequest']>()
+  const [pending, setPending] = useState<AiSidebarProps['homeRequest']>()
+  useEffect(() => {
+    if (!open || !homeRequest || homeRequest === handled.current) return
+    handled.current = homeRequest
+    if (isLoading) {
+      setInput(homeRequest.text)
+      return
+    }
+    setHistoryOpen(false)
+    setMessages([{ id: 'welcome', role: 'assistant', content: getWelcome(language) }])
+    setCurrentConvId(null)
+    convIdRef.current = null
+    setSelectedTemplate(undefined)
+    setScopeLocked(!!context.projectId)
+    setInput(homeRequest.text)
+    setPending(homeRequest)
+  }, [open, homeRequest, isLoading, language, context.projectId])
+
+  useEffect(() => {
+    if (!pending) return
+    setPending(undefined)
+    if (open && pending === homeRequest && input === pending.text) void send()
+  }, [open, pending, homeRequest, input, send])
 
   const stop = () => {
     abortRef.current?.abort()
@@ -996,6 +1030,19 @@ function MessageBubble({ msg }: { msg: Message }) {
         </div>
       )}
 
+      {msg.memory && msg.content && <details className="max-w-[90%] text-xs text-slate-400 mb-1">
+        <summary className="cursor-pointer hover:text-primary-400">{language === 'en' ? 'Memory in context' : language === 'be' ? 'Памяць у кантэксце' : 'Память в контексте'}</summary>
+        <div className="mt-2 max-h-60 overflow-y-auto rounded-xl bg-surface-900 p-3 space-y-2">
+          <p>{language === 'en' ? 'Sent to the model automatically. Only visible in this session.' : language === 'be' ? 'Перададзена мадэлі аўтаматычна. Бачна толькі ў гэтым сеансе.' : 'Передано модели автоматически. Видно только в этом сеансе.'}</p>
+          {([
+            [language === 'en' ? 'Core' : 'Ядро', msg.memory.core],
+            [language === 'en' ? 'By topic' : language === 'be' ? 'Па тэме' : 'По теме', msg.memory.recalled],
+            [language === 'en' ? 'Project' : language === 'be' ? 'Праект' : 'Проект', msg.memory.project],
+          ] as const).map(([title, value]) => value && <div key={title}>
+            <strong>{title}</strong><p className="whitespace-pre-wrap break-words text-slate-300">{value}</p>
+          </div>)}
+        </div>
+      </details>}
       {/* Main message bubble */}
       {(msg.content || (!msg.isThinking && !isUser)) && (
         <div

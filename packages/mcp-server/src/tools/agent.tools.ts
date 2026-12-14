@@ -3,11 +3,19 @@ import { z } from 'zod'
 import * as api from '../client.js'
 
 const ok = (data: unknown) => ({ content: [{ type: 'text' as const, text: typeof data === 'string' ? data : JSON.stringify(data, null, 2) }] })
+const activePersonal = (r: any) => !r.data?._superseded && !String(r.data?.topic ?? '').startsWith('code:')
 const slim = (c: any) => ({ id: c.id, key: c.key, name: c.name, fields: c.fields })
 
 // Resolve the Memory module project + a key→collectionId map for a workspace.
-async function resolveMemory(workspaceId?: string): Promise<{ wsId: string; projectId: string; byKey: Record<string, string> }> {
+async function resolveMemory(workspaceId?: string, code = false): Promise<{ wsId: string; projectId: string; byKey: Record<string, string> }> {
   let wsId = workspaceId
+  // A Code checkout must never fall back to a shared workspace if the
+  // personal workspace endpoint is unavailable.
+  if (code) {
+    const personal = await api.workspaces.personal() as {id?:string} | null
+    if (!personal?.id || (workspaceId && workspaceId !== personal.id)) throw new Error('Code requires the personal workspace')
+    wsId = personal.id
+  }
   if (!wsId) {
     // Default to the user's canonical Personal workspace (memory lives there,
     // the same across all their workspaces); fall back to the first visible one.
@@ -20,7 +28,11 @@ async function resolveMemory(workspaceId?: string): Promise<{ wsId: string; proj
     }
   }
   const projects = (await api.projects.listByWorkspace(wsId)) as any[]
-  const proj = projects.find((p) => p.moduleId === 'memory')
+  let proj = projects.find((p) => p.moduleId === 'memory')
+  if (!proj) {
+    const setup = await api.modules.install(wsId, 'memory') as { projectId?: string }
+    if (setup.projectId) proj = { id: setup.projectId }
+  }
   if (!proj) throw new Error(`No memory module in workspace ${wsId} (this key sees ${projects.length} project(s)). Use the API key whose account owns the data, or call sinout_setup_memory.`)
   const cols = (await api.collections.listByProject(proj.id)) as any[]
   const byKey: Record<string, string> = {}
@@ -61,7 +73,7 @@ export function registerAgentTools(server: McpServer) {
   // Onboard: make sure this agent has its own memory workspace with the Memory module.
   server.tool(
     'sinout_setup_memory',
-    'Ensure this agent has its own memory workspace with the Memory («Память») module installed. Creates a workspace if none exists and installs the module (idempotent). Call once at the start of a session. Returns workspaceId and the memory collections (core/facts/entities/episodes) with their field schema.',
+    'Ensure this agent has its own memory workspace with agent memory ready. Creates a workspace if none exists and initializes memory (idempotent). Call once at the start of a session. Returns workspaceId and the memory collections (core/facts/entities/episodes) with their field schema.',
     {
       workspaceId: z.string().optional().describe('Use this workspace (else first existing, else create one)'),
       name: z.string().optional().describe('Name for a new workspace if one must be created'),
@@ -92,7 +104,7 @@ export function registerAgentTools(server: McpServer) {
   // One-call bootstrap — self-provisioning. START HERE every session.
   server.tool(
     'sinout_init_agent',
-    'START HERE. Bootstrap EVERYTHING in one call: ensures you have a memory workspace (creates one + installs the Memory module if you have none — works from scratch), then returns your workspace, all module projects with their collections (by NAME + field schema, so no hardcoded IDs), your memory Core (soul rules), recent facts, and whether semantic recall is active. Idempotent — safe to call at the start of every session instead of setup_memory + reading resources + recall separately.',
+    'START HERE. Bootstrap EVERYTHING in one call: ensures you have a memory workspace (creates one + initializes agent memory if you have none — works from scratch), then returns your workspace, all module projects with their collections (by NAME + field schema, so no hardcoded IDs), your memory Core (soul rules), recent facts, and whether semantic recall is active. Idempotent — safe to call at the start of every session instead of setup_memory + reading resources + recall separately.',
     {
       workspaceId: z.string().optional().describe('Use this workspace (else your first one, else a new one is created)'),
       agentName: z.string().optional().describe('Name for the workspace if one must be created (default "Agent memory")'),
@@ -129,8 +141,8 @@ export function registerAgentTools(server: McpServer) {
       // 4. Core (soul rules) + recent facts.
       let core: any[] = []
       let recentFacts: any[] = []
-      if (byKey.core) core = ((await api.collections.records(byKey.core)) as any[]).map((r) => ({ key: r.data?.key, content: r.data?.content })).filter((x) => x.content)
-      if (byKey.facts) recentFacts = ((await api.collections.records(byKey.facts)) as any[])
+      if (byKey.core) core = ((await api.collections.records(byKey.core)) as any[]).filter(activePersonal).map((r) => ({ key: r.data?.key, content: r.data?.content })).filter((x) => x.content)
+      if (byKey.facts) recentFacts = ((await api.collections.records(byKey.facts)) as any[]).filter(activePersonal)
         .sort((a, b) => String(b.data?.date ?? b.createdAt).localeCompare(String(a.data?.date ?? a.createdAt)))
         .slice(0, 10)
         .map((r) => ({ id: r.id, text: r.data?.text, topic: r.data?.topic, importance: r.data?.importance }))
@@ -181,12 +193,14 @@ export function registerAgentTools(server: McpServer) {
       workspaceId: z.string().optional().describe('Workspace (else your first one)'),
       key: z.string().optional().describe('For kind=core: unique key (upsert overwrites the same key — no duplicate, no loss)'),
       topic: z.string().optional().describe('For kind=fact: topic/tag'),
+      memoryType: z.enum(['architecture','decision','incident','project','feedback','reference','user']).optional(),
+      memoryTitle: z.string().trim().min(1).max(500).optional().describe('Stable document title for a Code topic'),
       importance: z.enum(['low', 'medium', 'high']).optional().describe('For kind=fact'),
       name: z.string().optional().describe('For kind=entity: entity name'),
       type: z.string().optional().describe('For kind=entity: person|project|concept|place|org|other'),
     },
-    async ({ content, kind, workspaceId, key, topic, importance, name, type }) => {
-      const { byKey } = await resolveMemory(workspaceId)
+    async ({ content, kind, workspaceId, key, topic, memoryTitle, memoryType, importance, name, type }) => {
+      const { byKey } = await resolveMemory(workspaceId,topic?.startsWith('code:'))
       const now = new Date().toISOString()
       if (kind === 'core') {
         const cid = byKey['core']; if (!cid) throw new Error('core collection missing')
@@ -206,7 +220,7 @@ export function registerAgentTools(server: McpServer) {
         return ok(await api.collections.createRecord(cid, { when: now, event: content }))
       }
       const cid = byKey['facts']; if (!cid) throw new Error('facts collection missing')
-      return ok(await api.collections.createRecord(cid, { text: content, topic, importance, date: now }))
+      return ok(await api.collections.createRecord(cid, { text: content, topic, memoryTitle, memoryType, importance, date: now }))
     },
   )
 
@@ -216,6 +230,7 @@ export function registerAgentTools(server: McpServer) {
     'Reliable recall: scans ALL your memory collections (core/facts/entities/episodes) and ranks by relevance — so anything you stored is found, not forgotten. Call BEFORE answering anything that may depend on past context. scope=all also scans other modules (Finance/Medical Record/…).',
     {
       query: z.string().describe('What to recall'),
+      topic: z.string().min(1).max(512).optional().describe('Exact fact topic. Excludes other topics and pages.'),
       workspaceId: z.string().optional(),
       scope: z.enum(['memory', 'all']).default('memory').describe('memory = your memory only; all = also other modules'),
       limit: z.number().default(10).describe('Max results'),
@@ -223,12 +238,43 @@ export function registerAgentTools(server: McpServer) {
       until: z.string().optional().describe('ISO date — only memories created on/before'),
       includePages: z.boolean().default(true).describe('Also scan pages you created (not just collection records)'),
     },
-    async ({ query, workspaceId, scope, limit, since, until, includePages }) => {
-      const { wsId, projectId, byKey } = await resolveMemory(workspaceId)
+    async ({ query, workspaceId, scope, limit, since, until, includePages, topic }) => {
+      const { wsId, projectId, byKey } = await resolveMemory(workspaceId,topic?.startsWith('code:'))
       const qTok = new Set(tokens(query)); const qLower = query.toLowerCase()
       const sinceT = since ? Date.parse(since) : NaN
       const untilT = until ? Date.parse(until) : NaN
       const inRange = (r: any) => { const t = Date.parse(r.createdAt ?? r.created_at ?? ''); if (!isNaN(sinceT) && t < sinceT) return false; if (!isNaN(untilT) && t > untilT) return false; return true }
+      if (topic) {
+        if (!byKey.facts) return ok([])
+        const recs = await api.collections.records(byKey.facts, topic) as any[]
+        const index = query === topic
+        const hits = recs.filter(r => inRange(r) && !r.data?._superseded && r.data?.topic === topic)
+          .map(r => {
+            const text = String(r.data.text ?? '').replace(/^\[SinoutX Code · проект .*?\] /, '').toLowerCase()
+            const words = new Set(tokens(text))
+            const title = new Set(tokens(String(r.data.memoryTitle ?? '')+' '+String(r.data.memoryType ?? '')))
+            const score = index ? 1 : [...qTok].reduce((n,w)=>n+(title.has(w)?4:words.has(w)?2:0),0)
+              + (qLower.length >= 3 && text.includes(qLower) ? 2 : 0)
+            return { collection: 'facts', recordId: r.id, data: r.data, score, updatedAt: r.updatedAt }
+          }).filter(r => r.score > 0)
+          .sort((a,b) => b.score - a.score || Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+        // Code's MCP transport truncates generic tool output at 30k characters.
+        // Bound complete JSON records here so it never receives a broken array.
+        const result = []
+        for (const hit of hits.slice(0, Math.max(1, Math.min(limit, 100)))) {
+          const data = { topic, text: String(hit.data.text ?? ''),
+            memoryTitle: typeof hit.data.memoryTitle === 'string' ? hit.data.memoryTitle.slice(0,500) : undefined,
+            memoryType: typeof hit.data.memoryType === 'string' ? hit.data.memoryType.slice(0,32) : undefined }
+          if (index) data.text = data.text.slice(0, 610)
+          const entry = { ...hit, data }
+          while (data.text.length > 256 && JSON.stringify([...result,entry],null,2).length > 29000) {
+            data.text = data.text.slice(0,Math.floor(data.text.length * .8)) + '…'
+          }
+          if (JSON.stringify([...result,entry],null,2).length > 29000) break
+          result.push(entry)
+        }
+        return ok(result)
+      }
       const targets: { collectionId: string; collectionKey: string }[] = Object.entries(byKey).map(([k, id]) => ({ collectionId: id, collectionKey: k }))
       if (scope === 'all') {
         const projects = (await api.projects.listByWorkspace(wsId)) as any[]
@@ -245,7 +291,7 @@ export function registerAgentTools(server: McpServer) {
       try {
         const sem = (await api.collections.recall(wsId, query, targets.map((t) => t.collectionId), limit, since, until)) as { semantic: boolean; results: any[] }
         if (sem?.semantic && sem.results?.length) {
-          recordResults = sem.results.map((r) => ({ collection: labelById.get(r.collectionId) ?? r.collectionId, recordId: r.recordId, data: r.data, score: r.score, via: 'semantic' }))
+          recordResults = sem.results.filter(activePersonal).map((r) => ({ collection: labelById.get(r.collectionId) ?? r.collectionId, recordId: r.recordId, data: r.data, score: r.score, via: 'semantic' }))
         }
       } catch { /* fall back to keyword */ }
       if (!recordResults.length) {
@@ -253,7 +299,7 @@ export function registerAgentTools(server: McpServer) {
         for (const t of targets) {
           const recs = (await api.collections.records(t.collectionId)) as any[]
           for (const r of recs) {
-            if (!inRange(r)) continue
+            if (!inRange(r) || !activePersonal(r)) continue
             const text = JSON.stringify(r.data ?? {}).toLowerCase()
             let score = 0; for (const w of qTok) if (text.includes(w)) score++
             if (qLower && text.includes(qLower)) score += 2

@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import type { PrismaClient } from '@prisma/client'
 import { randomUUID } from 'crypto'
-import { uploadFile, deleteFile, getPublicUrl, getPresignedUrl, minio, BUCKET } from '../../lib/storage.js'
+import { uploadFile, deleteFile, getPublicUrl, getPresignedUrl, minio, BUCKET, isCodeImportStoragePath, readStoredFile } from '../../lib/storage.js'
 import { canUploadFile } from '../../lib/plans.js'
 import { denyIfNotMember, getProjectWorkspaceId } from '../../lib/requireAccess.js'
 import { isSafeWebhookUrl } from '../../lib/webhook.js'
@@ -10,6 +10,9 @@ import { toStorableImage } from '../../lib/images.js'
 import { isActiveMime } from '../../lib/mime.js'
 
 const MAX_FILE_SIZE = 100 * 1024 * 1024 // 100 MB
+const attachmentContentPath = (id: string) => `/api/v1/attachments/${id}/content`
+const attachmentUrl = (attachment: { id: string; storagePath: string }) =>
+  isCodeImportStoragePath(attachment.storagePath) ? attachmentContentPath(attachment.id) : getPublicUrl(attachment.storagePath)
 
 export async function uploadRoutes(app: FastifyInstance, prisma: PrismaClient) {
   // POST /upload — upload a file, returns Attachment
@@ -167,9 +170,7 @@ export async function uploadRoutes(app: FastifyInstance, prisma: PrismaClient) {
       if (wsId && await denyIfNotMember(prisma, wsId, req.authUser!.id, reply)) return
     }
 
-    const where: Record<string, unknown> = {}
-    if (projectId) where.projectId = projectId
-    else where.workspaceId = workspaceId
+    const where = { ...(projectId && { projectId }), ...(workspaceId && { workspaceId }) }
 
     const attachments = await prisma.attachment.findMany({
       where,
@@ -177,10 +178,7 @@ export async function uploadRoutes(app: FastifyInstance, prisma: PrismaClient) {
       take: 200,
     })
 
-    return reply.send(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      attachments.map((a: any) => ({ ...a, url: getPublicUrl(a.storagePath) })),
-    )
+    return reply.send(attachments.map(a => ({ ...a, url: attachmentUrl(a) })))
   })
 
   // PATCH /attachments/:id — update description / isImportant / projectId
@@ -199,7 +197,7 @@ export async function uploadRoutes(app: FastifyInstance, prisma: PrismaClient) {
         ...('projectId' in body && { projectId: body.projectId ?? null }),
       },
     })
-    return reply.send({ ...attachment, url: getPublicUrl(attachment.storagePath) })
+    return reply.send({ ...attachment, url: attachmentUrl(attachment) })
   })
 
   // GET /attachments/:id/content — stream file through backend (proxy, fixes CORS)
@@ -209,8 +207,7 @@ export async function uploadRoutes(app: FastifyInstance, prisma: PrismaClient) {
     if (!attachment) return reply.status(404).send({ error: 'Not found' })
     if (await denyIfNotMember(prisma, attachment.workspaceId, req.authUser!.id, reply)) return
 
-    const { minio, BUCKET } = await import('../../lib/storage.js')
-    const stream = await minio.getObject(BUCKET, attachment.storagePath)
+    const stream = await readStoredFile(attachment.storagePath)
 
     const mime = attachment.mimeType || ''
     // HTML/SVG/XML served inline from the API's own origin would run as the app.
@@ -231,7 +228,7 @@ export async function uploadRoutes(app: FastifyInstance, prisma: PrismaClient) {
     if (!attachment) return reply.status(404).send({ error: 'Not found' })
     if (await denyIfNotMember(prisma, attachment.workspaceId, req.authUser!.id, reply)) return
 
-    const url = await getPresignedUrl(attachment.storagePath)
+    const url = isCodeImportStoragePath(attachment.storagePath) ? attachmentContentPath(id) : await getPresignedUrl(attachment.storagePath)
     return reply.send({ url })
   })
 

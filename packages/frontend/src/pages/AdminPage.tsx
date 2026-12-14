@@ -5,6 +5,9 @@ import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'rec
 import { api, moduleApi, filenameFromDisposition } from '@/api/client'
 import { ProviderConnect } from '@/components/settings/ProviderConnect'
 import { ModelFilterControls } from '@/components/settings/ModelFilterControls'
+import { WorkerBenchmarkHint } from '@/components/settings/WorkerBenchmarkHint'
+import { SearchHistoryTab } from '@/components/admin/SearchHistoryTab'
+import { WORKER_FIELDS, workerNames, workerFilters, type WorkerField } from '@/lib/workerProfiles'
 import { emptyModelFilters, matchesModelFilters, compareModelPrice } from '@/lib/modelFilters'
 import { BENCHMARK_TASKS, taskBenchmark, compareBenchmark, type ModelBenchmark } from '@/lib/modelBenchmarks'
 import { Modal } from '@/components/common/Modal'
@@ -181,7 +184,7 @@ interface CatalogView {
 
 interface MaxPrice { prompt?: number; completion?: number }
 interface ManagedSlotView { hasKey: boolean; provider?: string; model?: string; baseUrl?: string; maxPrice?: MaxPrice | null; effectiveMaxPrice?: MaxPrice }
-interface ManagedView { ai: ManagedSlotView; image: ManagedSlotView; vision: ManagedSlotView; embeddings: ManagedSlotView; code: ManagedSlotView; codeLight: ManagedSlotView; codeStrong: ManagedSlotView; codeRouter: ManagedSlotView }
+type ManagedView = Record<'ai' | 'image' | 'vision' | 'embeddings' | 'code' | 'codeLight' | 'codeStrong' | 'codeRouter' | WorkerField, ManagedSlotView>
 type ManagedPatch = Partial<Record<keyof ManagedView, { provider?: string; apiKey?: string; model?: string; baseUrl?: string; maxPrice?: MaxPrice | null }>>
 
 const adminApi = {
@@ -193,7 +196,7 @@ const adminApi = {
   getPricing: () => api.get<PricingView>('/admin/pricing').then((r) => r.data),
   updatePricing: (p: { marginPercent?: number; model?: { id: string; input: number; cachedInput: number; output: number }; image?: { id: string; perImage: number } }) =>
     api.patch<PricingView>('/admin/pricing', p).then((r) => r.data),
-  testProvider: (params: { provider: string; apiKey?: string; baseUrl?: string; model?: string; slot?: 'ai' | 'vision' | 'code' | 'codeLight' | 'codeStrong' | 'codeRouter' }) =>
+  testProvider: (params: { provider: string; apiKey?: string; baseUrl?: string; model?: string; slot?: 'ai' | 'vision' | 'code' | 'codeLight' | 'codeStrong' | 'codeRouter' | WorkerField }) =>
     api.post<{ ok: boolean; error?: string; message?: string; models?: ModelOpt[] }>('/ai/settings/test', params).then((r) => r.data),
   testImage: (params: { provider: string; apiKey?: string; baseUrl?: string; model?: string; slot?: 'image' }) =>
     api.post<{ ok: boolean; error?: string; message?: string; models?: ModelOpt[] }>('/ai/settings/test-image', params).then((r) => r.data),
@@ -302,12 +305,13 @@ const ACTION_LABELS: Record<string, string> = {
 
 // ─── Component ────────────────────────────────────────────────────────────────
 
-type Tab = 'users' | 'monitoring' | 'usage' | 'model' | 'settings' | 'licenses' | 'audit' | 'backup'
+type Tab = 'users' | 'monitoring' | 'usage' | 'search' | 'model' | 'settings' | 'licenses' | 'audit' | 'backup'
 
 const ROLE_COLORS = { OWNER: 'text-amber-400', ADMIN: 'text-primary-400', MEMBER: 'text-slate-400' }
 
 export function AdminPage() {
   const [tab, setTab] = useState<Tab>('users')
+  const language = useLanguageStore(s => s.language)
   const { user: currentUser } = useAuthStore()
   const t = useT()
   const a = t.admin
@@ -327,6 +331,7 @@ export function AdminPage() {
     { id: 'users', label: a.tabs.users, icon: <Users size={16} /> },
     { id: 'monitoring', label: a.tabs.monitoring, icon: <Activity size={16} /> },
     { id: 'usage', label: a.tabs.usage, icon: <Coins size={16} /> },
+    { id: 'search', label: language === 'ru' ? 'Поиск' : language === 'be' ? 'Пошук' : 'Search', icon: <Network size={16} /> },
     { id: 'model', label: a.tabs.model, icon: <Bot size={16} /> },
     { id: 'settings', label: a.tabs.settings, icon: <Settings size={16} /> },
     { id: 'licenses', label: a.tabs.licenses, icon: <Key size={16} /> },
@@ -343,13 +348,13 @@ export function AdminPage() {
           <StatsBar />
 
           {/* Tabs */}
-          <div className="flex gap-1 border-b border-slate-800 mb-6 mt-6">
+          <div className="flex gap-1 border-b border-slate-800 mb-6 mt-6 overflow-x-auto">
             {tabs.map((t) => (
               <button
                 key={t.id}
                 onClick={() => setTab(t.id)}
                 className={cn(
-                  'flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors -mb-px',
+                  'flex items-center gap-2 px-4 py-2 text-sm font-medium border-b-2 transition-colors -mb-px whitespace-nowrap shrink-0',
                   tab === t.id
                     ? 'border-primary-500 text-primary-400'
                     : 'border-transparent text-slate-400 hover:text-slate-200',
@@ -363,6 +368,7 @@ export function AdminPage() {
           {tab === 'users' && <UsersTab currentUserId={currentUser?.id ?? ''} currentRole={currentUser?.role ?? ''} />}
           {tab === 'monitoring' && <MonitoringTab />}
           {tab === 'usage' && <UsageTab />}
+          {tab === 'search' && <SearchHistoryTab />}
           {tab === 'model' && <ModelTab />}
           {tab === 'settings' && <SettingsTab />}
           {tab === 'licenses' && <LicensesTab />}
@@ -817,7 +823,7 @@ function EditUserModal({ user, currentRole, onClose }: { user: AdminUser; curren
  * so tomorrow's default reaches an instance that never touched the table.
  */
 interface PricingSlot {
-  slot: 'ai' | 'vision' | 'embeddings' | 'image' | 'code' | 'codeLight' | 'codeStrong' | 'codeRouter'
+  slot: keyof ManagedView
   provider: string | null
   model: string | null
   price: { input: number; cachedInput: number; output: number } | null
@@ -840,6 +846,7 @@ interface PricingView {
 function PricingCard() {
   const qc = useQueryClient()
   const t = useT()
+  const { language } = useLanguageStore()
   const pr = t.admin.pricing
   const { data } = useQuery({ queryKey: ['admin-pricing'], queryFn: adminApi.getPricing })
   const [margin, setMargin] = useState<number | null>(null)
@@ -905,7 +912,8 @@ function PricingCard() {
             </thead>
             <tbody>
               {configured.map((s) => {
-                const label = s.slot === 'ai' ? pr.slotAi : s.slot === 'code' ? `${pr.slotCode} · ${t.admin.managed.tierMedium}`
+                const workerIndex = WORKER_FIELDS.indexOf(s.slot as WorkerField)
+                const label = workerIndex >= 0 ? `${pr.slotCode} · ${workerNames(language)[workerIndex]}` : s.slot === 'ai' ? pr.slotAi : s.slot === 'code' ? `${pr.slotCode} · ${t.admin.managed.tierMedium}`
                   : s.slot === 'codeLight' ? `${pr.slotCode} · ${t.admin.managed.tierLight}`
                   : s.slot === 'codeStrong' ? `${pr.slotCode} · ${t.admin.managed.tierStrong}`
                   : s.slot === 'codeRouter' ? t.admin.managed.slotRouter : s.slot === 'vision' ? pr.slotVision
@@ -1046,6 +1054,12 @@ function ManagedPriceCap({ slot, title, saved, save }: { slot: keyof ManagedView
 function ManagedKeysCard() {
   const qc = useQueryClient()
   const m = useT().admin.managed
+  const { language } = useLanguageStore()
+  const workerText = language === 'en'
+    ? { title: 'Specialist workers', hint: 'The main agent chooses a specialty. Each worker uses its own model and price cap, within the shared task budget. Empty roles are unavailable; no model substitution. Choose inexpensive tool-capable models here.', names: ['Research', 'Coding', 'Documents', 'Commands and installation', 'Review'] }
+    : language === 'be'
+      ? { title: 'Выканаўцы па спецыяльнасцях', hint: 'Галоўны агент выбірае спецыяльнасць. У кожнага выканаўцы свая мадэль і мяжа цаны ў агульным бюджэце задачы. Пустая роля недаступная, мадэль не падмяняецца. Тут выбірайце недарагія мадэлі з падтрымкай інструментаў.', names: ['Пошук', 'Код', 'Дакументы', 'Каманды і ўсталяванне', 'Праверка'] }
+      : { title: 'Исполнители по специальностям', hint: 'Основной агент выбирает специальность. У каждого исполнителя своя модель и потолок цены в общем бюджете задачи. Пустая роль недоступна, модель не подменяется. Здесь выбирайте недорогие модели с поддержкой инструментов.', names: ['Поиск', 'Код', 'Документы', 'Команды и установка', 'Проверка'] }
   const { data } = useQuery({ queryKey: ['admin-managed'], queryFn: adminApi.getManaged })
   const { data: catalog } = useQuery({ queryKey: ['admin-catalog'], queryFn: () => adminApi.getCatalog() })
   // Same curated vision list the user's own BYOK slot offers — served from the
@@ -1140,6 +1154,20 @@ function ManagedKeysCard() {
           <p className="text-[11px] text-slate-500">{m.routerHint}</p>
           {data.codeRouter?.provider === 'openrouter' && <ManagedPriceCap slot="codeRouter" title={m.slotRouter} saved={data.codeRouter} save={(x) => saveCap('codeRouter', x)} />}
         </div>
+      </section>
+
+      <section className="space-y-3 rounded-xl border border-slate-700 p-4">
+        <h4 className="text-sm font-medium text-slate-200">{workerText.title}</h4>
+        <p className="text-xs text-slate-500">{workerText.hint}</p>
+        {WORKER_FIELDS.map((slot, i) => <div key={slot} className="rounded-lg border border-slate-800 p-3 space-y-1">
+          <ProviderConnect title={workerText.names[i]} providers={MANAGED_LLM_PROVIDERS} workerSlot={slot}
+            modelCatalog={catalog?.models} current={data[slot] ?? { hasKey: false }}
+            keyless={(p) => KEYLESS.has(p) || p === data.ai.provider}
+            listModels={(p) => adminApi.testProvider({ ...p, slot })}
+            save={(x) => saveSlot(slot, x)} reset={() => resetSlot(slot)} />
+          <WorkerBenchmarkHint slot={slot} model={data[slot]?.provider === 'openrouter' ? catalog?.models.find(m => m.id === data[slot]?.model) ?? { id: data[slot].model ?? '' } : undefined} />
+          {data[slot]?.provider === 'openrouter' && <ManagedPriceCap slot={slot} title={workerText.names[i]} saved={data[slot]} save={(x) => saveCap(slot, x)} />}
+        </div>)}
       </section>
 
       <ProviderConnect title={m.slotVision} providers={ocrProviders.map((p) => p.key)}
@@ -1319,6 +1347,8 @@ function ModelDetailModal({ model, stars, onRate, onClose, c }: {
 function ModelCatalogCard() {
   const qc = useQueryClient()
   const c = useT().admin.catalog
+  const { language } = useLanguageStore()
+  const [worker, setWorker] = useState<WorkerField>()
   const [detail, setDetail] = useState<CatalogModel | null>(null)
   const { data, isLoading, isError, error } = useQuery({ queryKey: ['admin-catalog'], queryFn: () => adminApi.getCatalog() })
   const [q, setQ] = useState('')
@@ -1440,7 +1470,18 @@ function ModelCatalogCard() {
           <option value="unrated">{c.ratingUnrated}</option>
         </select>
       </div>
-      <ModelFilterControls value={filters} onChange={setFilters} />
+      <label className="block text-xs text-slate-400">{language === 'en' ? 'Choose for a worker' : language === 'be' ? 'Падабраць для выканаўцы' : 'Подобрать для исполнителя'}
+        <select data-worker-picker className={sel + ' ml-2'} value={worker ?? ''} onChange={e => {
+          const slot = e.target.value as WorkerField | ''
+          setWorker(slot || undefined)
+          if (slot) { setFilters(f => ({ ...f, benchmarkTask: workerFilters(slot).benchmarkTask, tags: [...new Set([...f.tags, 'tools'])] })); setSort('quality') }
+        }}>
+          <option value="">{language === 'en' ? 'Manual filters' : language === 'be' ? 'Ручныя фільтры' : 'Фильтры вручную'}</option>
+          {WORKER_FIELDS.map((slot, i) => <option key={slot} value={slot}>{workerNames(language)[i]}</option>)}
+        </select>
+      </label>
+      {worker && <WorkerBenchmarkHint slot={worker} />}
+      <ModelFilterControls value={filters} onChange={next => { setFilters(next); if (next.benchmarkTask !== filters.benchmarkTask) setWorker(undefined) }} />
       <p className="text-[11px] text-slate-500">{c.priceSortHint}</p>
       <p className="text-[11px] text-slate-500">
         {data?.benchmark?.source && <a href={data.benchmark.source} target="_blank" rel="noreferrer" className="text-primary-400 underline">LiveBench</a>}

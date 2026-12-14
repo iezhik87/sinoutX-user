@@ -3,9 +3,10 @@ import { useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api/client'
 
 type SinoutXEvent =
+  | { type: 'event.updated'; workspaceId: string; projectId: string; eventId: string }
   | { type: 'connected'; workspaceId: string }
   | { type: 'page.updated' | 'page.created' | 'page.deleted'; workspaceId: string; projectId: string; pageId: string }
-  | { type: 'task.updated' | 'task.created'; workspaceId: string; projectId: string; taskId: string }
+  | { type: 'task.updated' | 'task.created' | 'task.deleted'; workspaceId: string; projectId: string; taskId: string }
   | { type: 'note.created' | 'note.updated'; workspaceId: string; noteId: string }
   | { type: 'canvas.updated'; workspaceId: string; canvasId: string }
 
@@ -59,17 +60,27 @@ export function useRealtimeUpdates(workspaceId: string | null) {
         case 'page.created':
         case 'page.updated':
         case 'page.deleted':
+          qc.invalidateQueries({ queryKey: ['recent-pages'] })
+          qc.invalidateQueries({ queryKey: ['dashboard-stats'] })
           qc.invalidateQueries({ queryKey: ['page', event.pageId] })
           qc.invalidateQueries({ queryKey: ['pages', 'tree', event.projectId] })
           qc.invalidateQueries({ queryKey: ['pages-list', event.projectId] })
           // AI memory page has its own query key (own nav item, not in the tree)
           qc.invalidateQueries({ queryKey: ['memory-page', event.projectId] })
           break
+        case 'task.deleted':
         case 'task.created':
         case 'task.updated':
-          qc.invalidateQueries({ queryKey: ['tasks', event.projectId] })
+          qc.invalidateQueries({ queryKey: ['calendar-agenda'] })
+          qc.invalidateQueries({ queryKey: ['tasks-calendar'] })
+          qc.invalidateQueries({ queryKey: ['tasks'] })
           qc.invalidateQueries({ queryKey: ['dashboard-stats'] })
           qc.invalidateQueries({ queryKey: ['dashboard-tasks'] })
+          break
+        case 'event.updated':
+          qc.invalidateQueries({ queryKey: ['calendar-agenda'] })
+          qc.invalidateQueries({ queryKey: ['events'] })
+          qc.invalidateQueries({ queryKey: ['upcoming-events'] })
           break
         case 'note.created':
         case 'note.updated':

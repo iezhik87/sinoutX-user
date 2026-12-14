@@ -12,13 +12,15 @@ const SEARXNG = process.env.SEARXNG_URL || 'http://searxng:8080'
 const QUERY = process.env.SEARCH_DOCTOR_QUERY || 'купить фидер Минск'
 const API_ONLY = process.env.SEARCH_DOCTOR_API_ONLY === '1'
 const BROWSER_ONLY = process.env.SEARCH_DOCTOR_BROWSER_ONLY === '1'
+const SERVICE_ONLY = process.env.SEARCH_DOCTOR_SERVICE_ONLY === '1'
 const API_KEY = process.env.SEARCH_API_KEY?.trim() || ''
 const BROWSER_TOKEN = process.env.BROWSER_SEARCH_TOKEN || ''
+const SERVICE_TOKEN = process.env.SEARCH_SERVICE_TOKEN || ''
 const ENGINES = ['yandex', 'seznam', 'google', 'brave', 'duckduckgo', 'mojeek',
   'startpage', 'qwant', 'bing', 'yahoo', 'marginalia', 'wikipedia']
 
 const pad = (s, n) => String(s).padEnd(n)
-const safe = (text) => [API_KEY, BROWSER_TOKEN].filter(Boolean).reduce((s, secret) => s.split(secret).join('[скрыт]'), String(text)).replace(/[\r\n\t]/g, ' ').slice(0, 160)
+const safe = (text) => [API_KEY, BROWSER_TOKEN, SERVICE_TOKEN].filter(Boolean).reduce((s, secret) => s.split(secret).join('[скрыт]'), String(text)).replace(/[\r\n\t]/g, ' ').slice(0, 160)
 let configuredEngines = null
 
 // Exactly one small request to the same provider/endpoint the backend uses.
@@ -117,13 +119,38 @@ async function engine(name) {
   }
 }
 
+async function checkSearchService() {
+  if (process.env.SEARCH_SERVICE_ENABLED !== 'true' || !SERVICE_TOKEN) {
+    console.log('SinoutX Search: не включён или не задан служебный токен.')
+    process.exitCode = 1
+    return
+  }
+  console.log('SinoutX Search: один запрос сервиса; может выполнить до двух обращений к платному API и запасные попытки.')
+  try {
+    const { createHash } = await import('node:crypto')
+    const response = await fetch(`${(process.env.SEARCH_SERVICE_URL || 'http://search-service:8092').replace(/\/$/, '')}/search`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${SERVICE_TOKEN}` },
+      body: JSON.stringify({ query: QUERY, limit: 3, read_pages: 1, language: 'all', ui_language: 'ru', country: 'by', scope: createHash('sha256').update('search-doctor').digest('hex'), actor: { channel: 'diagnostic' } }),
+      signal: AbortSignal.timeout(65_000),
+    })
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    const out = await response.json()
+    console.log(`SinoutX Search: ${safe(out.status)}; результатов: ${Number(out.count) || 0}; кэш: ${out.cached ? 'да' : 'нет'}; ${Number(out.elapsedMs) || 0} мс; ID: ${safe(out.requestId)}`)
+    for (const a of out.attempts ?? []) console.log(`  ${safe(a.provider)}: ${safe(a.status)}; запрос ${Number(a.variant) + 1}; ${Number(a.count) || 0} результатов; ${Number(a.elapsedMs) || 0} мс`)
+    for (const q of out.queries ?? []) console.log(`  формулировка: ${safe(q)}`)
+    for (const r of out.results ?? []) console.log(`  ${safe(r.title)} — ${safe(r.url)}; чтение: ${safe(r.readStatus)}`)
+    if (!out.results?.length) process.exitCode = 1
+  } catch (error) { console.log(`SinoutX Search: ✖ ${safe(error.message)}`); process.exitCode = 1 }
+}
+
 console.log(`\nЗапрос: «${safe(QUERY)}»\nSearXNG: ${safe(SEARXNG)}\n`)
-if (BROWSER_ONLY) await checkBrowser()
+if (SERVICE_ONLY) await checkSearchService()
+else if (BROWSER_ONLY) await checkBrowser()
 else {
   await checkApi()
   if (!API_ONLY && process.env.BROWSER_SEARCH_MODE && process.env.BROWSER_SEARCH_MODE !== 'off') await checkBrowser()
 }
-if (!API_ONLY && !BROWSER_ONLY) {
+if (!API_ONLY && !BROWSER_ONLY && !SERVICE_ONLY) {
 try {
   const r = await fetch(new URL('/config', SEARXNG), { signal: AbortSignal.timeout(10_000) })
   if (!r.ok) throw new Error(`HTTP ${r.status}`)

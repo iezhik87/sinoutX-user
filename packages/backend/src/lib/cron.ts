@@ -1,3 +1,6 @@
+import { unsuitableMemory } from '../modules/ai/memoryPolicy.js'
+import { nextOccurrence, isValidRule, type RecurrenceRule } from './planning.js'
+import { advanceRecurringTask, advanceRecurringEvent } from './planning-recurring.js'
 import cron from 'node-cron'
 import { decryptIntegrationConfig } from '../modules/integration/secrets.js'
 import type { PrismaClient } from '@prisma/client'
@@ -21,32 +24,6 @@ import { indexRecord, recallRecords } from './embeddings.js'
 import { promises as fs } from 'fs'
 import { join } from 'path'
 
-// ─── Recurrence helpers ───────────────────────────────────────────────────────
-
-type RecurrenceRule = 'daily' | 'weekly' | 'biweekly' | 'monthly' | 'yearly' | 'weekdays'
-
-function nextOccurrence(from: Date, rule: RecurrenceRule): Date {
-  const d = new Date(from)
-  switch (rule) {
-    case 'daily':    d.setDate(d.getDate() + 1); break
-    case 'weekly':   d.setDate(d.getDate() + 7); break
-    case 'biweekly': d.setDate(d.getDate() + 14); break
-    case 'monthly':  d.setMonth(d.getMonth() + 1); break
-    case 'yearly':   d.setFullYear(d.getFullYear() + 1); break
-    case 'weekdays': {
-      // Skip to next weekday (Mon–Fri)
-      d.setDate(d.getDate() + 1)
-      while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1)
-      break
-    }
-  }
-  return d
-}
-
-function isValidRule(r: string | null): r is RecurrenceRule {
-  return ['daily', 'weekly', 'biweekly', 'monthly', 'yearly', 'weekdays'].includes(r ?? '')
-}
-
 // ─── Recurring tasks ──────────────────────────────────────────────────────────
 
 async function processRecurringTasks(prisma: PrismaClient) {
@@ -63,50 +40,8 @@ async function processRecurringTasks(prisma: PrismaClient) {
   })
 
   for (const task of tasks) {
-    if (!isValidRule(task.recurrenceRule)) continue
-
-    const baseDue = task.dueDate ?? now
-    const nextDue = nextOccurrence(baseDue, task.recurrenceRule as RecurrenceRule)
-    // Shift reminders forward by the same delta so the next instance keeps them.
-    const occDelta = nextDue.getTime() - baseDue.getTime()
-    const nextReminders = (task.reminderAt ?? []).map((r) => new Date(r.getTime() + occDelta))
-
-    // CONSUME the completed instance so it never re-spawns — recurrence moves to
-    // the new instance. Without this, a DONE recurring task with a past dueDate
-    // matched every hourly run and created an endless stream of duplicates (each
-    // publishing task.created, which spammed trigger skills). Do this FIRST.
-    await prisma.task.update({ where: { id: task.id }, data: { isRecurring: false } })
-
-    // If the next occurrence already exists (e.g. spawned on completion), skip.
-    const exists = await prisma.task.findFirst({
-      where: { projectId: task.projectId, title: task.title, dueDate: nextDue, isRecurring: true, isDeleted: false },
-      select: { id: true },
-    })
-    if (exists) continue
-
-    // Create new task instance for next occurrence
-    const newTask = await prisma.task.create({
-      data: {
-        projectId: task.projectId,
-        pageId: task.pageId,
-        boardId: task.boardId,
-        title: task.title,
-        status: 'TODO',
-        priority: task.priority,
-        dueDate: nextDue,
-        reminderAt: nextReminders,
-        isRecurring: true,
-        recurrenceRule: task.recurrenceRule,
-        position: 0,
-      },
-    })
-
-    await publish({
-      type: 'task.created',
-      workspaceId: await getWorkspaceId(prisma, 'project', task.projectId),
-      projectId: task.projectId,
-      taskId: newTask.id,
-    })
+    const next = await prisma.$transaction(tx => advanceRecurringTask(tx, task.id, now))
+    if (next) await publish({ type: 'task.created', workspaceId: await getWorkspaceId(prisma, 'project', task.projectId), projectId: task.projectId, taskId: next.id })
   }
 
   if (tasks.length > 0) {
@@ -128,40 +63,8 @@ async function processRecurringEvents(prisma: PrismaClient) {
   })
 
   for (const event of events) {
-    if (!isValidRule(event.recurrenceRule)) continue
-
-    const nextStart = nextOccurrence(event.startAt, event.recurrenceRule as RecurrenceRule)
-    const duration = event.endAt ? event.endAt.getTime() - event.startAt.getTime() : 0
-    // Shift reminders forward by the same delta so the next occurrence keeps them.
-    const occDelta = nextStart.getTime() - event.startAt.getTime()
-    const nextReminders = (event.reminderAt ?? []).map((r) => new Date(r.getTime() + occDelta))
-
-    // Check if next occurrence already exists to avoid duplicates
-    const exists = await prisma.calendarEvent.findFirst({
-      where: {
-        projectId: event.projectId,
-        title: event.title,
-        startAt: nextStart,
-      },
-    })
-    if (exists) continue
-
-    await prisma.calendarEvent.create({
-      data: {
-        projectId: event.projectId,
-        title: event.title,
-        description: event.description,
-        startAt: nextStart,
-        endAt: duration > 0 ? new Date(nextStart.getTime() + duration) : null,
-        allDay: event.allDay,
-        isRecurring: true,
-        recurrenceRule: event.recurrenceRule,
-        color: event.color,
-        location: event.location,
-        reminderAt: nextReminders,
-        linkedDocuments: event.linkedDocuments as object,
-      },
-    })
+    const next = await advanceRecurringEvent(prisma, event.id, now)
+    if (next) await publish({ type: 'event.updated', workspaceId: await getWorkspaceId(prisma, 'project', event.projectId), projectId: event.projectId, eventId: next.id })
   }
 }
 
@@ -279,7 +182,8 @@ const EPISODE_SYSTEM = 'Кратко резюмируй фрагмент диа�
 async function processEpisodeCapture(prisma: PrismaClient) {
   const idle = new Date(Date.now() - 30 * 60_000)
   const convs = await prisma.aiConversation.findMany({
-    where: { updatedAt: { lt: idle } }, orderBy: { updatedAt: 'desc' }, take: 25,
+    // Never turn a project conversation into a cross-project personal fact.
+    where: { projectId: null, workspace: { isPersonal: true }, updatedAt: { lt: idle } }, orderBy: { updatedAt: 'desc' }, take: 25,
     select: { id: true, workspaceId: true, title: true, summarizedAt: true, updatedAt: true },
   })
   for (const c of convs) {
@@ -318,7 +222,7 @@ async function processEpisodeCapture(prisma: PrismaClient) {
  */
 const REMINDER_CATCHUP_HOURS = 6
 
-async function processReminders(prisma: PrismaClient) {
+export async function processReminders(prisma: PrismaClient) {
   const now = new Date()
   const from = new Date(now.getTime() - REMINDER_CATCHUP_HOURS * 3600_000)
 
@@ -330,20 +234,14 @@ async function processReminders(prisma: PrismaClient) {
     WHERE t.is_deleted = false
       AND t.status NOT IN ('DONE', 'CANCELLED')
       AND r >= ${from} AND r <= ${now}
-      AND NOT EXISTS (
-        SELECT 1 FROM reminder_sent s
-        WHERE s.kind = 'task' AND s.ref_id = t.id AND s.remind_at = r
-      )
+      AND (NOT EXISTS (SELECT 1 FROM reminder_sent s WHERE s.kind = 'task' AND s.ref_id = t.id AND s.remind_at = r) OR NOT EXISTS (SELECT 1 FROM reminder_sent s WHERE s.kind = 'task:app' AND s.ref_id = t.id AND s.remind_at = r))
   `
 
   const events = await prisma.$queryRaw<Array<{ id: string; title: string; project_id: string; remind_at: Date }>>`
     SELECT e.id, e.title, e.project_id, r AS remind_at
     FROM calendar_events e, unnest(e.reminder_at) AS r
     WHERE r >= ${from} AND r <= ${now}
-      AND NOT EXISTS (
-        SELECT 1 FROM reminder_sent s
-        WHERE s.kind = 'event' AND s.ref_id = e.id AND s.remind_at = r
-      )
+      AND (NOT EXISTS (SELECT 1 FROM reminder_sent s WHERE s.kind = 'event' AND s.ref_id = e.id AND s.remind_at = r) OR NOT EXISTS (SELECT 1 FROM reminder_sent s WHERE s.kind = 'event:app' AND s.ref_id = e.id AND s.remind_at = r))
   `
 
   if (tasks.length === 0 && events.length === 0) return
@@ -354,14 +252,6 @@ async function processReminders(prisma: PrismaClient) {
     select: { id: true, workspaceId: true, name: true },
   })
   const projectMap = new Map(projects.map((p) => [p.id, p]))
-  const workspaceIds = [...new Set(projects.map((p) => p.workspaceId))]
-
-  // Cheap early exit: nobody is reachable on any messenger.
-  const reachable = await prisma.integration.count({
-    where: { workspaceId: { in: workspaceIds }, type: { in: ['TELEGRAM', 'VIBER'] }, status: 'ACTIVE' },
-  })
-  if (reachable === 0) return
-
   /**
    * Сначала занимаем напоминание, потом отправляем.
    *
@@ -371,6 +261,24 @@ async function processReminders(prisma: PrismaClient) {
    * шагами слал бы одно и то же каждую минуту все шесть часов.
    */
   async function deliver(kind: 'task' | 'event', refId: string, remindAt: Date, text: string, workspaceId: string): Promise<boolean> {
+    // Re-read after selection: completing a task or removing its reminder must
+    // cancel a pending delivery. App notification and its claim commit together.
+    const fresh = kind === 'task'
+      ? await prisma.task.findFirst({ where: { id: refId, isDeleted: false, status: { notIn: ['DONE', 'CANCELLED'] }, reminderAt: { has: remindAt } } })
+      : await prisma.calendarEvent.findFirst({ where: { id: refId, reminderAt: { has: remindAt } } })
+    if (!fresh) return false
+    const projectId = fresh.projectId
+    try {
+      await prisma.$transaction(async tx => {
+        await tx.reminderSent.create({ data: { kind: `${kind}:app`, refId, remindAt } })
+        await tx.notification.create({ data: { workspaceId, type: 'reminder', title: `Напоминание: ${fresh.title}`, body: text,
+          link: kind === 'task' ? `/projects/${projectId}/tasks?taskId=${refId}` : `/projects/${projectId}/calendar` } })
+      })
+    } catch (e) {
+      if (!(e && typeof e === 'object' && 'code' in e && e.code === 'P2002')) throw e
+    }
+    const reachable = await prisma.integration.count({ where: { workspaceId, type: { in: ['TELEGRAM', 'VIBER'] }, status: 'ACTIVE' } })
+    if (!reachable) return false
     try {
       await prisma.reminderSent.create({ data: { kind, refId, remindAt } })
     } catch {
@@ -708,8 +616,8 @@ async function processMedcardReminders(prisma: PrismaClient) {
 // workspaces without an AI provider. New facts/entities are embedded for recall.
 
 const CONSOLIDATION_SYSTEM = `Ты — система консолидации памяти агента. Тебе дают свежие ЭПИЗОДЫ (события/диалоги/наблюдения). Извлеки из них устойчивые ФАКТЫ и СУЩНОСТИ — только значимое и долгоиграющее, не разовый шум. Верни СТРОГО JSON без markdown и без текста вокруг:
-{"facts":[{"text":"...","topic":"...","importance":"low|medium|high"}],"entities":[{"name":"...","type":"person|project|concept|place|org|other","attributes":"..."}]}
-Кратко, без дублей. Только JSON.`
+{"facts":[{"text":"...","topic":"...","importance":"low|medium|high"}],"entities":[{"name":"...","type":"person|concept|place|org|other","attributes":"..."}]}
+Только личные факты и связанные с пользователем люди и организации. Пропусти проекты, гипотезы, даты, задачи, временные состояния, секреты и цитаты. Кратко, без дублей. Только JSON.`
 
 export interface ConsolidationResult {
   workspaceId: string
@@ -750,18 +658,22 @@ export async function consolidateMemory(
       if (!epCol || (!factCol && !entCol)) { res.skipped = 'memory collections missing'; out.push(res); continue }
 
       const eps = await prisma.collectionRecord.findMany({ where: { collectionId: epCol.id }, orderBy: { createdAt: 'desc' }, take: 80 })
-      const fresh = eps.filter((e) => !(e.data as Record<string, unknown>)?._consolidated).slice(0, 40)
+      const fresh = eps.filter((e) => !(e.data as Record<string, unknown>)?._consolidated && !(e.data as Record<string, unknown>)?._superseded).slice(0, 40)
       res.episodes = fresh.length
       if (fresh.length < minFresh) { res.skipped = `too few new episodes (${fresh.length})`; out.push(res); continue }
 
-      const text = fresh.map((e) => { const d = e.data as Record<string, unknown>; return `- ${d.when ?? ''} ${d.event ?? ''}`.trim() }).join('\n').slice(0, 12000)
-      let parsed: Record<string, unknown>
-      try {
-        parsed = parseAssembled(await completeOnce(p.workspaceId, CONSOLIDATION_SYSTEM, text, prisma))
-      } catch (e) {
-        res.skipped = `AI provider error: ${(e as Error).message || 'no chat model on workspace'}`
-        out.push(res)
-        continue
+      const text = fresh.map(e => String((e.data as Record<string,unknown>)?.event ?? '').trim())
+        .filter(event => event && !unsuitableMemory(event, 'personal'))
+        .map(event => '- ' + event).join('\n').slice(0,12000)
+      let parsed: Record<string, unknown> = {}
+      if (text) {
+        try {
+          parsed = parseAssembled(await completeOnce(p.workspaceId, CONSOLIDATION_SYSTEM, text, prisma))
+        } catch (e) {
+          res.skipped = `AI provider error: ${(e as Error).message || 'no chat model on workspace'}`
+          out.push(res)
+          continue
+        }
       }
 
       const cfg = await getEmbeddingsConfig(p.workspaceId, prisma).catch(() => null)
@@ -770,25 +682,33 @@ export async function consolidateMemory(
 
       // Is there already a near-identical record in this collection? Uses the
       // semantic index — a restated fact ("likes tea" vs "prefers tea") is caught
-      // even without the same words. Without embeddings we can't tell, so allow it.
+      // even without the same words. Exact matches also work without embeddings.
       const isDuplicate = async (colId: string, text: string): Promise<boolean> => {
-        if (!cfg || !text.trim()) return false
+        if (!text.trim()) return false
+        const [exact] = await prisma.$queryRaw<{id:string}[]>`
+          SELECT id FROM collection_records WHERE collection_id = ${colId}
+            AND COALESCE(data->>'topic','') NOT LIKE 'code:%'
+            AND lower(trim(COALESCE(data->>'text',data->>'name'))) = lower(trim(${text})) LIMIT 1`
+        if (exact) return true
+        if (!cfg) return false
         const hits = await recallRecords(prisma, cfg, {
           workspaceId: p.workspaceId, query: text, collectionIds: [colId], limit: 1,
-          minScore: CONSOLIDATION_DEDUP_MIN, backfill: false,
+          minScore: CONSOLIDATION_DEDUP_MIN, backfill: false, excludeCode: true,
         }).catch(() => [])
         return hits.length > 0
       }
 
       if (factCol) for (const f of facts) {
-        if (!f?.text) continue
+        if (typeof f?.text !== 'string' || !f.text.trim() || String(f.topic ?? '').startsWith('code:') ||
+          unsuitableMemory([f.text, f.topic].join(' '), 'personal')) continue
         if (await isDuplicate(factCol.id, String(f.text))) { res.dupes = (res.dupes ?? 0) + 1; continue }
         const rec = await prisma.collectionRecord.create({ data: { collectionId: factCol.id, data: { text: String(f.text), topic: String(f.topic ?? ''), importance: String(f.importance ?? 'medium'), source: 'consolidation', date: now.toISOString() } as object } })
         if (cfg) void indexRecord(prisma, rec, p.workspaceId, cfg).catch(() => {})
         res.created++
       }
       if (entCol) for (const en of entities) {
-        if (!en?.name) continue
+        if (typeof en?.name !== 'string' || !en.name.trim() || en.type === 'project' ||
+          unsuitableMemory([en.name, en.attributes].join(' '), 'personal')) continue
         if (await isDuplicate(entCol.id, String(en.name))) { res.dupes = (res.dupes ?? 0) + 1; continue }
         const rec = await prisma.collectionRecord.create({ data: { collectionId: entCol.id, data: { name: String(en.name), type: String(en.type ?? 'other'), attributes: String(en.attributes ?? '') } as object } })
         if (cfg) void indexRecord(prisma, rec, p.workspaceId, cfg).catch(() => {})
@@ -796,7 +716,7 @@ export async function consolidateMemory(
       }
 
       for (const e of fresh) {
-        await prisma.collectionRecord.update({ where: { id: e.id }, data: { data: { ...(e.data as object), _consolidated: now.toISOString() } as object } }).catch(() => {})
+        await prisma.collectionRecord.updateMany({ where: { id: e.id, updatedAt: e.updatedAt }, data: { data: { ...(e.data as object), _consolidated: now.toISOString() } as object } }).catch(() => {})
       }
       if (res.created || res.dupes) console.log(`[cron] memory consolidation: ${fresh.length} episodes → ${res.created} facts/entities${res.dupes ? `, ${res.dupes} dupes skipped` : ''} (ws ${p.workspaceId})`)
     } catch (e) {

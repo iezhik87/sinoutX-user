@@ -32,6 +32,8 @@ export type AuditAction =
   | 'admin.settings_changed'
   | 'admin.user_created'
   | 'admin.user_deleted'
+  | 'admin.code_budget_reconcile'
+  | 'admin.code_subscription_access'
   | 'admin.wallet_adjusted'
   | 'admin.managed_keys_updated'
   | 'admin.pricing_updated'

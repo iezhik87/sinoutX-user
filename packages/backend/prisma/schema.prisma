@@ -204,10 +204,24 @@ model CollectionRecord {
   updatedAt    DateTime @updatedAt @map("updated_at")
 
   collection Collection        @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  revisions  MemoryRevision[]
   embedding  RecordEmbedding?
 
   @@index([collectionId])
   @@map("collection_records")
+}
+
+// Kept separate so historical text cannot leak into recall or embeddings.
+model MemoryRevision {
+  id        String   @id @default(cuid())
+  recordId  String   @map("record_id")
+  text      String
+  action    String
+  createdAt DateTime @default(now()) @map("created_at")
+  record    CollectionRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+
+  @@index([recordId, createdAt])
+  @@map("memory_revisions")
 }
 
 // Semantic index for a collection record (Phase 2 memory recall). Vector stored
@@ -307,6 +321,8 @@ model Task {
   startDate      DateTime?   @map("start_date")
   isRecurring    Boolean     @default(false) @map("is_recurring")
   recurrenceRule String?     @map("recurrence_rule")
+  recurrenceAnchorAt DateTime? @map("recurrence_anchor_at")
+  timeZone String? @map("time_zone")
   reminderAt     DateTime[]  @map("reminder_at")
   assignee       String?
   position       Int         @default(0)
@@ -379,6 +395,8 @@ model CalendarEvent {
   allDay         Boolean  @default(false) @map("all_day")
   isRecurring    Boolean  @default(false) @map("is_recurring")
   recurrenceRule String?  @map("recurrence_rule")
+  recurrenceAnchorAt DateTime? @map("recurrence_anchor_at")
+  timeZone String? @map("time_zone")
   reminderAt     DateTime[] @map("reminder_at")
   linkedDocuments Json    @default("[]") @map("linked_documents")
   color          String?
@@ -591,6 +609,8 @@ model User {
   // Wallet, in micro-dollars (1e-6 USD). Only managed-model tokens draw on it;
   // a BYOK user never touches this number.
   balanceMicroUsd  Int       @default(0) @map("balance_micro_usd")
+  codeBillingMode  String?   @map("code_billing_mode")
+  codeSubscriptionUntil DateTime? @map("code_subscription_until")
   /// Set when a cloud subscription charge could not be covered. The account stays
   /// readable and exportable — only writes are blocked. Cleared on top-up.
   frozenAt         DateTime? @map("frozen_at")
@@ -1070,6 +1090,49 @@ model AuditLog {
 // `cachedInputTokens` is billed separately by providers — DeepSeek charges 120x
 // less for a cache hit, so ignoring it would overstate cost by an order of
 // magnitude.
+model CodeBudgetBucket {
+  id String @id @default(uuid())
+  userId String @map("user_id")
+  kind String
+  key String
+  limitMicroUsd Int @map("limit_micro_usd")
+  spentMicroUsd Int @default(0) @map("spent_micro_usd")
+  reservedMicroUsd Int @default(0) @map("reserved_micro_usd")
+  startsAt DateTime @map("starts_at")
+  endsAt DateTime? @map("ends_at")
+  tasks CodeBudgetReservation[] @relation("BudgetTask")
+  windows CodeBudgetReservation[] @relation("BudgetWindow")
+  weeks CodeBudgetReservation[] @relation("BudgetWeek")
+  @@unique([userId, kind, key])
+  @@index([userId, kind, endsAt])
+  @@map("code_budget_buckets")
+}
+
+model CodeBudgetReservation {
+  id String @id @default(uuid())
+  userId String @map("user_id")
+  taskId String @map("task_id")
+  windowId String @map("window_id")
+  weekId String @map("week_id")
+  state String @default("reserved")
+  funding String @default("wallet")
+  amountMicroUsd Int @map("amount_micro_usd")
+  chargedMicroUsd Int @default(0) @map("charged_micro_usd")
+  overrunMicroUsd Int @default(0) @map("overrun_micro_usd")
+  margin Float
+  promptPrice Float @map("prompt_price")
+  completionPrice Float @map("completion_price")
+  model String
+  source String
+  createdAt DateTime @default(now()) @map("created_at")
+  settledAt DateTime? @map("settled_at")
+  task CodeBudgetBucket @relation("BudgetTask", fields: [taskId], references: [id])
+  window CodeBudgetBucket @relation("BudgetWindow", fields: [windowId], references: [id])
+  week CodeBudgetBucket @relation("BudgetWeek", fields: [weekId], references: [id])
+  @@index([userId, state])
+  @@map("code_budget_reservations")
+}
+
 model AiUsage {
   id                String   @id @default(cuid())
   workspaceId       String?  @map("workspace_id")

@@ -1183,13 +1183,13 @@ function AIAssistantTab({ workspaceId }: { workspaceId: string }) {
             <p className="text-[11px] text-slate-500">{L('Wipe the assistant long-term memory (facts/core/episodes). Identity stays — it comes from settings above.', 'Очистить долговременную память ассистента (факты/ядро/эпизоды). Личность не пострадает — она из настроек выше.', 'Ачысціць доўгатэрміновую памяць асістэнта.')}</p>
             <button
               onClick={async () => {
-                if (!confirm(L('Wipe all of the assistant long-term memory? This cannot be undone.', 'Очистить всю долговременную память ассистента? Это необратимо.', 'Ачысціць усю памяць асістэнта? Незваротна.'))) return
+                if (!confirm(L('Clear personal agent memory? Project and Code notes are kept. This cannot be undone.', 'Проекты и записи Code сохранятся. Очистить личную память ассистента? Это необратимо.', 'Ачысціць усю памяць асістэнта? Незваротна.'))) return
                 const r = await aiSettingsApi.clearMemory()
                 alert(L(`Cleared ${r.cleared} memory records.`, `Удалено записей памяти: ${r.cleared}.`, `Выдалена: ${r.cleared}.`))
               }}
               className="flex-shrink-0 text-xs px-3 py-1.5 rounded-lg border border-red-600/40 text-red-400 hover:bg-red-600/10"
             >
-              {L('Clear memory', 'Очистить память', 'Ачысціць памяць')}
+              {L('Clear personal memory', 'Очистить личную память', 'Ачысціць асабістую памяць')}
             </button>
           </div>
         </div>

@@ -2,7 +2,7 @@ import { FastifyInstance } from 'fastify'
 import { PrismaClient } from '@prisma/client'
 import { PageService } from './page.service.js'
 import { GraphService } from '../graph/graph.service.js'
-import { createPageSchema, updatePageSchema, pageParamsSchema } from './page.schema.js'
+import { createPageSchema, updatePageSchema, pageIdSchema, pageParamsSchema } from './page.schema.js'
 import { publish } from '../../lib/redis.js'
 import { z } from 'zod'
 import { denyIfNotMember, denyIfNoProjectAccess, getProjectWorkspaceId } from '../../lib/requireAccess.js'
@@ -70,54 +70,30 @@ export async function pageRoutes(fastify: FastifyInstance, prisma: PrismaClient)
     const { projectId } = z.object({ projectId: z.string().cuid() }).parse(req.params)
     if (await denyIfNoProjectAccess(prisma, projectId, req.authUser!.id, reply)) return
 
-    // Prefer the page that AI tools already know about (aiMemoryPageId on project)
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
-      select: { aiMemoryPageId: true },
-    })
-
+    const project = await prisma.project.findUnique({ where: { id: projectId }, select: { aiMemoryPageId: true } })
     if (project?.aiMemoryPageId) {
-      const existing = await prisma.page.findUnique({
-        where: { id: project.aiMemoryPageId, isDeleted: false },
-      })
-      if (existing) {
-        // Ensure isMemory flag is set for consistency
-        if (!existing.isMemory) {
-          await prisma.page.update({ where: { id: existing.id }, data: { isMemory: true } })
-        }
-        return reply.send({ ...existing, isMemory: true })
-      }
+      const existing = await prisma.page.findUnique({ where: { id: project.aiMemoryPageId, projectId, isDeleted: false } })
+      if (existing?.isMemory) return reply.send(existing)
     }
-
-    // Fallback: find by isMemory flag
-    let page = await prisma.page.findFirst({
-      where: { projectId, isMemory: true, isDeleted: false },
-    })
-
-    if (!page) {
-      const lastPage = await prisma.page.findFirst({
-        where: { projectId, parentPageId: null },
-        orderBy: { position: 'desc' },
-        select: { position: true },
-      })
-      page = await prisma.page.create({
-        data: {
-          projectId,
-          title: 'AI Память',
-          icon: 'lucide:BrainCircuit',
-          isMemory: true,
-          position: (lastPage?.position ?? -1) + 1,
+    const fallback = await prisma.page.findFirst({ where: { projectId, isMemory: true, isDeleted: false }, orderBy: { updatedAt: 'desc' } })
+    if (fallback) return reply.send(fallback)
+    if (await denyIfNoProjectAccess(prisma, projectId, req.authUser!.id, reply, { write: true })) return
+    // Serialize first open with Code imports and the agent's append operation.
+    const page = await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM projects WHERE id = ${projectId} FOR UPDATE`
+      const project = await tx.project.findUniqueOrThrow({ where: { id: projectId } })
+      const existing = (project.aiMemoryPageId && await tx.page.findFirst({
+        where: { id: project.aiMemoryPageId, projectId, isDeleted: false },
+      })) || await tx.page.findFirst({ where: { projectId, isMemory: true, isDeleted: false } })
+      const result = existing
+        ? existing.isMemory ? existing : await tx.page.update({ where: { id: existing.id }, data: { isMemory: true } })
+        : await tx.page.create({ data: {
+          projectId, title: 'AI Память', icon: 'lucide:BrainCircuit', isMemory: true, isPublic: false,
           content: { type: 'doc', content: [] },
-        },
-      })
-    }
-
-    // Always sync aiMemoryPageId so AI tools know about this page
-    await prisma.project.update({
-      where: { id: projectId },
-      data: { aiMemoryPageId: page.id },
+        } })
+      await tx.project.update({ where: { id: projectId }, data: { aiMemoryPageId: result.id } })
+      return result
     })
-
     return reply.send(page)
   })
 
@@ -129,7 +105,7 @@ export async function pageRoutes(fastify: FastifyInstance, prisma: PrismaClient)
     }).parse(req.query)
     if (await denyIfNotMember(prisma, workspaceId, req.authUser!.id, reply, { allowViewer: true })) return
     const pages = await prisma.page.findMany({
-      where: { project: { workspaceId }, isDeleted: false, type: 'PAGE' },
+      where: { project: { workspaceId, status: 'ACTIVE' }, isDeleted: false, isMemory: false, type: 'PAGE' },
       orderBy: { updatedAt: 'desc' },
       take: limit,
       select: { id: true, title: true, icon: true, updatedAt: true, projectId: true, project: { select: { name: true } } },
@@ -194,7 +170,7 @@ export async function pageRoutes(fastify: FastifyInstance, prisma: PrismaClient)
       const { projectId } = z.object({ projectId: z.string().cuid() }).parse(req.params)
       if (await denyIfNoProjectAccess(prisma, projectId, req.authUser!.id, reply, { write: true })) return
       const { parentPageId, ids } = z
-        .object({ parentPageId: z.string().cuid().nullable().default(null), ids: z.array(z.string().cuid()) })
+        .object({ parentPageId: pageIdSchema.nullable().default(null), ids: z.array(pageIdSchema) })
         .parse(req.body)
       await service.reorder(projectId, parentPageId, ids)
       return reply.status(204).send()

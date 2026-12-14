@@ -13,6 +13,7 @@ import { errorHandler } from './middleware/errorHandler.js'
 import { createAuthMiddleware, requestApiKey } from './middleware/authenticate.js'
 import { isFrozen, primeFrozenCache } from './lib/frozen.js'
 import { primeBillingMode, isBillingEnabled } from './lib/billingMode.js'
+import { codeBillingState } from './lib/codeBilling.js'
 import { isSoloEdition, isLabEnabled } from './lib/edition.js'
 import { primeManaged } from './lib/managed.js'
 import { primePricing } from './lib/pricing.js'
@@ -39,6 +40,7 @@ import { llmRoutes } from './modules/llm/llm.routes.js'
 import { webSearchRoutes } from './modules/llm/search.routes.js'
 import { visionRoutes } from './modules/llm/vision.routes.js'
 import { codeObjectRoutes } from './modules/llm/objects.routes.js'
+import { codeProjectImportRoutes } from './modules/llm/project-import.routes.js'
 import { authRoutes } from './modules/auth/auth.routes.js'
 import { exportRoutes } from './modules/export/export.routes.js'
 import { pageVersionRoutes } from './modules/page/page-version.routes.js'
@@ -209,7 +211,15 @@ async function bootstrap() {
           // panel — that is where balances are credited. Lock him out of it and
           // the instance has no way back.
           const isOperator = req.authUser.role === 'OWNER' || req.authUser.role === 'ADMIN'
-          const allowed = FROZEN_ALLOWED.some((p) => url.startsWith(p)) || (isOperator && url.startsWith('/admin/'))
+          let allowCodeBilling = false
+          if (req.authVia === 'apikey') {
+            if (url === '/llm/billing-mode') allowCodeBilling = true
+            else if (url === '/llm/chat/completions') {
+              const mode = await codeBillingState(prisma, req.authUser.id)
+              allowCodeBilling = mode.mode === 'subscription' && mode.subscriptionAvailable
+            }
+          }
+          const allowed = allowCodeBilling || FROZEN_ALLOWED.some((p) => url.startsWith(p)) || (isOperator && url.startsWith('/admin/'))
           if (!allowed) {
             return reply.status(402).send({
               error: 'account_frozen',
@@ -286,6 +296,7 @@ async function bootstrap() {
       api.register((r) => webSearchRoutes(r, prisma))
       api.register((r) => visionRoutes(r, prisma))
       api.register((r) => codeObjectRoutes(r, prisma))
+      api.register((r) => codeProjectImportRoutes(r, prisma))
       api.register((r) => exportRoutes(r, prisma))
       api.register((r) => templateRoutes(r, prisma))
       api.register((r) => backupRoutes(r, prisma))

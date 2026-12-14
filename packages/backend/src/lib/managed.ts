@@ -15,6 +15,8 @@ import type { PrismaClient } from '@prisma/client'
 import { config } from '../config/index.js'
 import { encryptSecret, decryptSecret } from './crypto.js'
 import { effectiveMaxPrice, type OpenRouterMaxPrice } from './openRouterPolicy.js'
+import { WORKER_SLOTS, WORKER_ROLES, type WorkerRole } from './codeWorkers.js'
+export { WORKER_SLOTS, WORKER_ROLES, type WorkerRole } from './codeWorkers.js'
 
 export interface ManagedSlot {
   provider?: string
@@ -36,15 +38,20 @@ export interface ManagedConfig {
   codeStrong: ManagedSlot
   /** Small classifier model for automatic Code tier selection. */
   codeRouter: ManagedSlot
+  codeResearch: ManagedSlot
+  codeCoding: ManagedSlot
+  codeDocuments: ManagedSlot
+  codeOperations: ManagedSlot
+  codeReview: ManagedSlot
 }
 
 /** The single list of slots. Everything that iterates them reads it from here,
  *  so adding a fifth cannot be half-done. */
-export const MANAGED_SLOTS = ['ai', 'image', 'vision', 'embeddings', 'code', 'codeLight', 'codeStrong', 'codeRouter'] as const
+export const MANAGED_SLOTS = ['ai', 'image', 'vision', 'embeddings', 'code', 'codeLight', 'codeStrong', 'codeRouter', ...Object.values(WORKER_SLOTS)] as const
 export const MODEL_TIERS = ['light', 'medium', 'strong'] as const
 export type ModelTier = typeof MODEL_TIERS[number]
 
-const empty = (): ManagedConfig => ({ ai: {}, image: {}, embeddings: {}, vision: {}, code: {}, codeLight: {}, codeStrong: {}, codeRouter: {} })
+const empty = (): ManagedConfig => Object.fromEntries(MANAGED_SLOTS.map(slot => [slot, {}])) as unknown as ManagedConfig
 
 /** Decrypted. Never serialize this object into a response. */
 let cache: ManagedConfig = empty()
@@ -56,6 +63,7 @@ const clean = (s: ManagedSlot | undefined): ManagedSlot => ({
   baseUrl: s?.baseUrl || undefined,
   maxPrice: s?.maxPrice ?? undefined,
 })
+const decryptWorkers = (raw: Partial<ManagedConfig>) => Object.fromEntries(Object.values(WORKER_SLOTS).map(slot => [slot, { ...clean(raw[slot]), apiKey: decryptSecret(raw[slot]?.apiKey) }])) as Pick<ManagedConfig, typeof WORKER_SLOTS[WorkerRole]>
 
 /** Read the row, decrypt the keys, fill the cache. Called once at startup. */
 export async function primeManaged(prisma: PrismaClient): Promise<void> {
@@ -71,6 +79,7 @@ export async function primeManaged(prisma: PrismaClient): Promise<void> {
       codeLight: { ...clean(raw.codeLight), apiKey: decryptSecret(raw.codeLight?.apiKey) },
       codeStrong: { ...clean(raw.codeStrong), apiKey: decryptSecret(raw.codeStrong?.apiKey) },
       codeRouter: { ...clean(raw.codeRouter), apiKey: decryptSecret(raw.codeRouter?.apiKey) },
+      ...decryptWorkers(raw),
     }
   } catch (e) {
     console.error('[managed] could not load keys', (e as Error).message)
@@ -112,6 +121,11 @@ export async function saveManaged(prisma: PrismaClient, patch: Partial<ManagedCo
     codeLight: mergeSlot('codeLight'),
     codeStrong: mergeSlot('codeStrong'),
     codeRouter: mergeSlot('codeRouter'),
+    codeResearch: mergeSlot('codeResearch'),
+    codeCoding: mergeSlot('codeCoding'),
+    codeDocuments: mergeSlot('codeDocuments'),
+    codeOperations: mergeSlot('codeOperations'),
+    codeReview: mergeSlot('codeReview'),
   }
 
   await prisma.appSettings.upsert({
@@ -129,6 +143,7 @@ export async function saveManaged(prisma: PrismaClient, patch: Partial<ManagedCo
     codeLight: { ...clean(merged.codeLight), apiKey: decryptSecret(merged.codeLight.apiKey) },
     codeStrong: { ...clean(merged.codeStrong), apiKey: decryptSecret(merged.codeStrong.apiKey) },
     codeRouter: { ...clean(merged.codeRouter), apiKey: decryptSecret(merged.codeRouter.apiKey) },
+    ...decryptWorkers(merged),
   }
 }
 
@@ -156,6 +171,10 @@ export function managedForAdmin() {
     codeLight: { ...view(cache.codeLight), hasKey: !!getManagedKey('codeLight', cache.codeLight.provider ?? '') },
     codeStrong: { ...view(cache.codeStrong), hasKey: !!getManagedKey('codeStrong', cache.codeStrong.provider ?? '') },
     codeRouter: { ...view(cache.codeRouter), hasKey: !!getManagedKey('codeRouter', cache.codeRouter.provider ?? '') },
+    ...Object.fromEntries(WORKER_ROLES.map(role => {
+      const slot = WORKER_SLOTS[role]
+      return [slot, { ...view(cache[slot]), hasKey: !!getManagedKey(slot, cache[slot].provider ?? '') }]
+    })),
   }
 }
 
@@ -225,11 +244,19 @@ export function getManagedCode(tier?: ModelTier): { provider: string; apiKey: st
 
 /** Used by admin connection tests even BEFORE a tier has a model selected.
  * Only reuse a key for the same provider; never take one from another tier. */
-export function getManagedKey(slot: 'code' | 'codeLight' | 'codeStrong' | 'codeRouter', provider: string): string | undefined {
+export function getManagedKey(slot: 'code' | 'codeLight' | 'codeStrong' | 'codeRouter' | typeof WORKER_SLOTS[WorkerRole], provider: string): string | undefined {
   const c = cache[slot]
   if (c.provider === provider && c.apiKey) return c.apiKey
   const ai = getManagedAi()
   return ai?.provider === provider ? ai.apiKey : undefined
+}
+
+/** A specialty is explicit: an empty/broken slot never silently buys a stronger model. */
+export function getManagedWorker(role: WorkerRole) {
+  const slot = WORKER_SLOTS[role], c = cache[slot]
+  if (!c.provider || !c.model) return null
+  const apiKey = getManagedKey(slot, c.provider) ?? ''
+  return apiKey || c.provider === 'ollama' ? { provider: c.provider, model: c.model, apiKey, baseUrl: c.baseUrl, maxPrice: c.maxPrice, slot } : null
 }
 
 export function getManagedRouter(): { provider: string; apiKey: string; model: string; baseUrl?: string; maxPrice?: OpenRouterMaxPrice | null } | null {

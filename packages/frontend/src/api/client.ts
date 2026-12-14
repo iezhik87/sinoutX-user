@@ -105,6 +105,7 @@ api.interceptors.response.use(
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface Workspace {
+  memberRole?: string
   id: string
   name: string
   description: string | null
@@ -223,6 +224,10 @@ export const workspaceApi = {
 // ─── Project API ──────────────────────────────────────────────────────────────
 
 export interface DashboardStats {
+  todayCount?: number
+  overdueCount?: number
+  memories?: { projectId: string; name: string; updatedAt: string; excerpt: string }[]
+  agentActions?: { name: string; status: 'done' | 'error'; createdAt: string }[]
   projectStats: { id: string; totalTasks: number; doneTasks: number }[]
   overdueTasks: { id: string; title: string; dueDate: string; priority: string; status: string; projectId: string }[]
   todayTasks: { id: string; title: string; dueDate: string; priority: string; status: string; projectId: string }[]
@@ -260,7 +265,7 @@ export const projectApi = {
   people: () => api.get<PeopleOverview>('/people').then((r) => r.data),
   revokeInvite: (inviteId: string) => api.delete(`/people/invites/${inviteId}`),
   getDashboard: (workspaceId: string) =>
-    api.get<DashboardStats>(`/workspaces/${workspaceId}/dashboard`).then((r) => r.data),
+    api.get<DashboardStats>(`/workspaces/${workspaceId}/dashboard`, { params: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone } }).then((r) => r.data),
 }
 
 // ─── Page API ─────────────────────────────────────────────────────────────────
@@ -273,7 +278,7 @@ export const pageApi = {
   getById: (id: string) => api.get<Page>(`/pages/${id}`).then((r) => r.data),
   create: (data: { projectId: string; title?: string; parentPageId?: string | null; icon?: string; type?: 'PAGE' | 'FOLDER' }) =>
     api.post<Page>('/pages', data).then((r) => r.data),
-  update: (id: string, data: { title?: string; content?: Record<string, unknown>; icon?: string | null; parentPageId?: string | null }) =>
+  update: (id: string, data: { expectedUpdatedAt?: string; title?: string; content?: Record<string, unknown>; icon?: string | null; parentPageId?: string | null }) =>
     api.patch<Page>(`/pages/${id}`, data).then((r) => r.data),
   delete: (id: string) => api.delete(`/pages/${id}`),
   getBacklinks: (id: string) =>
@@ -399,6 +404,8 @@ export interface Task {
   startDate: string | null
   isRecurring: boolean
   recurrenceRule: string | null
+  timeZone?: string | null
+  recurrenceAnchorAt?: string | null
   reminderAt: string[]
   assignee: string | null
   position: number
@@ -462,12 +469,13 @@ export const taskApi = {
     boardId?: string
     boardColumnId?: string
     status?: TaskStatus
+    includeClosed?: boolean
     priority?: TaskPriority
     tagId?: string
     hasDueDate?: boolean
     page?: number
     limit?: number
-  }) => api.get<TasksResponse>('/tasks', { params }).then((r) => r.data),
+  }) => api.get<TasksResponse>('/tasks', { params: { includeClosed: true, ...params } }).then((r) => r.data),
 
   getById: (id: string) => api.get<Task>(`/tasks/${id}`).then((r) => r.data),
 
@@ -485,6 +493,7 @@ export const taskApi = {
     reminderAt?: string[]
     isRecurring?: boolean
     recurrenceRule?: string | null
+    timeZone?: string
     tagIds?: string[]
   }) => api.post<Task>('/tasks', data).then((r) => r.data),
 
@@ -502,8 +511,11 @@ export const taskApi = {
     reminderAt: string[]
     isRecurring: boolean
     recurrenceRule: string | null
+    timeZone: string
+    moveDays: number
+    moveMilliseconds: number
     tagIds: string[]
-  }>) => api.patch<Task>(`/tasks/${id}`, data).then((r) => r.data),
+  }>) => api.patch<Task & { nextDue?: string }>(`/tasks/${id}`, data).then((r) => r.data),
 
   delete: (id: string) => api.delete(`/tasks/${id}`),
 
@@ -860,6 +872,8 @@ export interface CalendarEvent {
   allDay: boolean
   isRecurring: boolean
   recurrenceRule: string | null
+  recurrenceAnchorAt?: string | null
+  timeZone?: string | null
   reminderAt: string[]
   linkedDocuments: { type: string; id: string }[]
   color: string | null
@@ -872,6 +886,7 @@ export interface CalendarEvent {
 // ─── Calendar API ─────────────────────────────────────────────────────────────
 
 export const calendarApi = {
+  agenda: (params: { projectId?: string; workspaceId?: string; from: string; to: string; includeClosed?: boolean; timeZone?: string }) => api.get<AgendaResponse>('/calendar/agenda', { params }).then(r => r.data),
   list: (params: { projectId?: string; workspaceId?: string; from?: string; to?: string }) =>
     api.get<CalendarEvent[]>('/events', { params }).then((r) => r.data),
 
@@ -889,13 +904,24 @@ export const calendarApi = {
     description?: string
     color?: string
     location?: string
+    isRecurring?: boolean
+    recurrenceRule?: string | null
+    reminderAt?: string[]
+    timeZone?: string
   }) => api.post<CalendarEvent>('/events', data).then((r) => r.data),
 
-  update: (id: string, data: Partial<CalendarEvent>) =>
+  update: (id: string, data: Partial<CalendarEvent> & { moveDays?: number; moveMilliseconds?: number }) =>
     api.patch<CalendarEvent>(`/events/${id}`, data).then((r) => r.data),
 
   delete: (id: string) => api.delete(`/events/${id}`),
 }
+
+export interface AgendaItem {
+  id: string; kind: 'task' | 'event' | 'reminder'; entityId: string; entityType: 'task' | 'event'; projectId: string
+  title: string; startAt: string; endAt: string | null; allDay: boolean; status?: TaskStatus; priority?: TaskPriority; timeZone: string
+  recurring: boolean; projected: boolean; project: { name: string; color: string | null }
+}
+export interface AgendaResponse { items: AgendaItem[]; truncated: boolean; from: string; to: string; generatedAt: string }
 
 // ─── Budget types ─────────────────────────────────────────────────────────────
 
@@ -1054,7 +1080,8 @@ export const uploadApi = {
     api.patch<Attachment>(`/attachments/${id}`, data).then((r) => r.data),
 
   getDownloadUrl: (id: string) =>
-    api.get<{ url: string }>(`/attachments/${id}/download`).then((r) => r.data.url),
+    api.get<{ url: string }>(`/attachments/${id}/download`).then(({ data }) =>
+      data.url === `/api/v1/attachments/${id}/content` ? attachmentContentUrl(id) : data.url),
 
   delete: (id: string) => api.delete(`/attachments/${id}`),
 }
@@ -1334,12 +1361,14 @@ export interface AiContext {
   genNotes?: boolean
 }
 
+export type MemoryContext = { core?: string; recalled?: string; project?: string }
+
 export const aiApi = {
   /** Открывает SSE-соединение и возвращает EventSource-совместимый ReadableStream */
   streamChat: async (
     messages: AiChatMessage[],
     context: AiContext,
-    onChunk: (event: { type: string; text?: string; tool?: string }) => void,
+    onChunk: (event: { type: string; text?: string; tool?: string; memory?: MemoryContext }) => void,
     signal?: AbortSignal,
   ) => {
     const res = await fetch('/api/v1/ai/chat', {

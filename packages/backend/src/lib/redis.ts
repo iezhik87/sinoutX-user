@@ -30,10 +30,12 @@ export async function connectRedis() {
 // ─── Pub/Sub helpers ─────────────────────────────────────────────────────────
 
 export type SinoutXEvent =
+  | { type: 'event.updated'; workspaceId: string; projectId: string; eventId: string }
   | { type: 'page.updated'; workspaceId: string; projectId: string; pageId: string }
   | { type: 'page.created'; workspaceId: string; projectId: string; pageId: string }
   | { type: 'page.deleted'; workspaceId: string; projectId: string; pageId: string }
   | { type: 'task.updated'; workspaceId: string; projectId: string; taskId: string }
+  | { type: 'task.deleted'; workspaceId: string; projectId: string; taskId: string }
   | { type: 'task.created'; workspaceId: string; projectId: string; taskId: string }
   | { type: 'note.created'; workspaceId: string; noteId: string }
   | { type: 'note.updated'; workspaceId: string; noteId: string }

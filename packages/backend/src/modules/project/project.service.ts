@@ -67,7 +67,8 @@ export class ProjectService {
     // but notes & attachments use ON DELETE SET NULL — so they'd be orphaned,
     // not deleted. We delete them explicitly here (and purge MinIO + Meili),
     // so removing a project removes ALL of its content.
-    const project = await this.prisma.project.findUnique({ where: { id }, select: { workspaceId: true } })
+    const project = await this.prisma.project.findUnique({ where: { id }, select: { workspaceId: true, moduleId: true } })
+    if (project?.moduleId === 'memory') throw Object.assign(new Error('Protected agent memory'), { statusCode: 409 })
     const [pages, tasks, notes, attachments] = await Promise.all([
       this.prisma.page.findMany({ where: { projectId: id }, select: { id: true } }),
       this.prisma.task.findMany({ where: { projectId: id }, select: { id: true } }),

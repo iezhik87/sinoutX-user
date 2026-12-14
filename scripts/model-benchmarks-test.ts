@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { LiveBenchClient, parseBenchmarkCsv, parseBenchmarkRuns, attachModelBenchmark, type BenchmarkResult } from '../packages/backend/src/lib/modelBenchmarks.ts'
 import { taskBenchmark, compareBenchmark } from '../packages/frontend/src/lib/modelBenchmarks.ts'
 import { emptyModelFilters, matchesModelFilters } from '../packages/frontend/src/lib/modelFilters.ts'
+import { WORKER_FIELDS, WORKER_PROFILES, workerFilters } from '../packages/frontend/src/lib/workerProfiles.ts'
+import { WORKER_SLOTS } from '../packages/backend/src/lib/codeWorkers.ts'
 
 const categories = {
   'Long Agentic': ['agentic'], Reasoning: ['reasoning'], Coding: ['coding'], Browser: ['browser'],
@@ -76,5 +78,22 @@ async function main() {
   assert.deepEqual([missing, zero, measured].sort((a, b) => compareBenchmark(a, b, 'coding', true)).map((m) => m.id), [zero.id, measured.id, missing.id])
   assert.equal(matchesModelFilters(missing, { ...emptyModelFilters(), benchmarkPresence: 'unscored' }), true)
   console.log('PASS exact model versions, zero-vs-missing, task ranking, combined price/score filters and unrated last')
+  assert.deepEqual([...WORKER_FIELDS].sort(), Object.values(WORKER_SLOTS).sort())
+  assert.equal(WORKER_PROFILES.codeDocuments.indirect, true)
+  assert.equal(WORKER_PROFILES.codeOperations.indirect, true)
+  assert.equal(WORKER_PROFILES.codeReview.indirect, true)
+  assert.equal(workerFilters('codeResearch').benchmarkTask, 'research')
+  assert.equal(workerFilters('codeCoding').benchmarkTask, 'coding')
+  const a = { ...measured, tags: ['tools'], id: 'a', benchmark: { ...benchmark!, runs: [{ model: 'a', scores: { coding: 95, research: 20 } }] } }
+  const b = { ...a, id: 'b', benchmark: { ...benchmark!, runs: [{ model: 'b', scores: { coding: 30, research: 90 } }] } }
+  assert.equal([a, b].sort((a, b) => compareBenchmark(a, b, workerFilters('codeResearch').benchmarkTask))[0].id, 'b')
+  assert.equal([a, b].sort((a, b) => compareBenchmark(a, b, workerFilters('codeCoding').benchmarkTask))[0].id, 'a')
+  assert.equal(matchesModelFilters({ ...a, tags: [] }, workerFilters('codeCoding')), false)
+  assert.equal(taskBenchmark(a, workerFilters('codeDocuments').benchmarkTask), null, 'missing specialty proxy is not invented from other scores')
+  for (const slot of WORKER_FIELDS) {
+    assert.equal(workerFilters(slot).benchmarkPresence, 'any', 'unmeasured models remain visible')
+    assert.deepEqual(workerFilters(slot).tags, ['tools'])
+  }
+  console.log('PASS worker profiles match server slots, specialty changes ranking, tools are required, indirect/missing scores stay explicit')
 }
 main().catch((error) => { console.error(error); process.exitCode = 1 })

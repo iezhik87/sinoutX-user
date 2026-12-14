@@ -2002,7 +2002,7 @@ const ru = {
     clear: 'Очистить',
     clearConfirm: 'Очистить всю память этого проекта? Это удалит всё содержимое страницы памяти.',
     title: 'AI Память',
-    description: 'Этот документ читается AI перед началом работы с проектом. Здесь записывается история сессий, принятые решения и важный контекст.',
+    description: 'Здесь хранятся решения, ваши правки и импортированные заметки Code. Агент подбирает выдержки по теме запроса и добавляет новые решения.',
   },
 
   embed: {
@@ -4129,7 +4129,7 @@ const en: typeof ru = {
     clear: 'Clear',
     clearConfirm: 'Clear all memory for this project? This deletes the entire memory page content.',
     title: 'AI Memory',
-    description: 'This document is read by the AI before it starts working with the project. It records session history, decisions made and important context.',
+    description: 'Project decisions, your edits and imported Code notes. The agent selects relevant excerpts and appends new decisions.',
   },
 
   embed: {
@@ -6252,7 +6252,7 @@ const be: typeof ru = {
     clear: 'Ачысціць',
     clearConfirm: 'Ачысціць усю памяць гэтага праекта? Гэта выдаліць увесь змест старонкі памяці.',
     title: 'AI Памяць',
-    description: 'Гэты дакумент чытаецца AI перад пачаткам працы з праектам. Тут запісваецца гісторыя сесій, прынятыя рашэнні і важны кантэкст.',
+    description: 'Тут захоўваюцца рашэнні, вашы праўкі і нататкі Code. Агент падбірае вытрымкі па тэме і дадае новыя рашэнні.',
   },
 
   embed: {

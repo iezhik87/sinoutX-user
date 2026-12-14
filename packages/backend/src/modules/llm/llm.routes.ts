@@ -13,15 +13,17 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import type { PrismaClient } from '@prisma/client'
 import { z } from 'zod'
-import { getManagedCode, MODEL_TIERS } from '../../lib/managed.js'
-import { isBillingEnabled } from '../../lib/billingMode.js'
+import { getManagedCode, getManagedWorker, MODEL_TIERS, WORKER_ROLES } from '../../lib/managed.js'
 import { canSpend, type SpendCheck } from '../../lib/wallet.js'
 import { emptyUsage, addUsage, parseOpenAIUsage, recordUsage, type TokenUsage } from '../../lib/usage.js'
 import { providerBaseUrl, openRouterPriceCap } from '../ai/ai.service.js'
 import type { AISettings } from '../ai/ai.service.js'
 import { streamAnthropicAsOpenAI, usageChunk, type OAIRequest } from './anthropic-bridge.js'
-import { modelTiers, resolveAutoModel, RoutingError } from './model-routing.js'
+import { modelTiers, resolveAutoModel, resolveWorkerModel, availableDelegationRoles, RoutingError } from './model-routing.js'
 import { isPriceCapRejection, PriceCapError, priceCapErrorBody } from '../../lib/openRouterPolicy.js'
+import { config } from '../../config/index.js'
+import { codeBillingModeSchema, codeBillingState } from '../../lib/codeBilling.js'
+import { BudgetError, budgetErrorBody, codeBudgetSnapshot, quoteCodeRequest, reserveCodeBudget, markCodeBudget, releaseCodeBudget, isPreInferenceRejection } from '../../lib/taskBudget.js'
 
 /** Fields forwarded to the provider. An allow-list, not a deny-list: OpenRouter
  *  reads `models` and `provider` as routing orders, and a client must not be
@@ -33,9 +35,11 @@ const FORWARDED = [
 ] as const
 
 const bodySchema = z.object({
+  budget_key: z.string().uuid().transform(v => v.toLowerCase()).optional(),
   messages: z.array(z.object({ role: z.enum(['system', 'developer', 'user', 'assistant', 'tool']) }).passthrough()).min(1),
   stream: z.boolean().optional(),
   model_tier: z.enum(['auto', ...MODEL_TIERS]).optional(),
+  worker_role: z.enum(WORKER_ROLES).optional(),
   routing_key: z.string().uuid().optional(),
   routing_task: z.string().trim().min(1).max(4000).optional(),
   stream_options: z.object({ include_usage: z.boolean().optional() }).passthrough().optional(),
@@ -51,6 +55,7 @@ function fail(reply: FastifyReply, status: number, message: string, code?: strin
 
 /** The agent's own words for an empty wallet: it has no settings screen to point at. */
 function walletRefusal(check: SpendCheck): string {
+  if (check.reason === 'reserved') return 'Свободный баланс зарезервирован другими запросами. Работа приостановлена до завершения или сверки расхода.'
   if (check.reason === 'monthly_cap') {
     return 'Достигнут месячный лимит расходов на модель SinoutX. Поднимите лимит в настройках SinoutX или подключите свою модель (sinout config provider …).'
   }
@@ -90,6 +95,36 @@ function upstreamMessage(raw: string): string {
 }
 
 export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
+  app.get('/llm/billing-mode', async (req, reply) => {
+    if (req.authVia !== 'apikey') return fail(reply, 401, 'Нужен ключ API SinoutX.')
+    return reply.send(await codeBillingState(prisma, req.authUser!.id))
+  })
+  app.patch('/llm/billing-mode', async (req, reply) => {
+    if (req.authVia !== 'apikey') return fail(reply, 401, 'Нужен ключ API SinoutX.')
+    const parsed = z.object({ mode: codeBillingModeSchema }).strict().safeParse(req.body)
+    if (!parsed.success) return fail(reply, 400, 'Неизвестный режим оплаты.')
+    const userId = req.authUser!.id
+    const state = await codeBillingState(prisma, userId)
+    const mode = parsed.data.mode
+    if (!state.enabled && !(state.billed && state.mode === 'subscription' && mode === 'paygo')) {
+      return fail(reply, 403, 'Выбор режима оплаты SinoutX Code пока недоступен.')
+    }
+    const updated = await prisma.user.updateMany({
+      where: { id: userId, ...(mode === 'subscription' && { codeSubscriptionUntil: { gt: new Date() } }) },
+      data: { codeBillingMode: mode },
+    })
+    if (!updated.count) return fail(reply, 403, 'Активная подписка SinoutX Code не найдена.', 'budget_subscription_inactive')
+    return reply.send(await codeBillingState(prisma, userId))
+  })
+  app.get('/llm/budget', async (req, reply) => {
+    if (req.authVia !== 'apikey') return fail(reply, 401, 'Нужен ключ API SinoutX.')
+    const mode = await codeBillingState(prisma, req.authUser!.id)
+    const plan = mode.mode === 'subscription' && mode.subscriptionAvailable
+    if (!plan && (!config.CODE_BUDGET_ENABLED || !mode.billed || mode.explicitMode)) return reply.send({ enabled: false, buckets: [] })
+    const parsed = z.object({ task_key: z.string().uuid().transform(v => v.toLowerCase()).optional() }).safeParse(req.query)
+    if (!parsed.success) return fail(reply, 400, 'Неверный task_key.')
+    return reply.send(await codeBudgetSnapshot(prisma, req.authUser!.id, parsed.data.task_key, plan ? 'subscription' : 'wallet'))
+  })
   app.get('/llm/model-tiers', async (req, reply) => {
     if (req.authVia !== 'apikey') return fail(reply, 401, 'Нужен ключ API SinoutX (sk_sinoutx_…).')
     return reply.send(modelTiers())
@@ -104,18 +139,30 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
     if (!parsed.success) return fail(reply, 400, `Неверный запрос: ${parsed.error.issues[0]?.path.join('.')} ${parsed.error.issues[0]?.message}`)
     const body = parsed.data
 
+    if (body.worker_role && body.model_tier) return fail(reply, 400, 'Укажите специальность или уровень модели, не оба поля.', 'worker_routing_conflict')
+    if (body.worker_role && !body.routing_key) return fail(reply, 400, 'Исполнителю нужен routing_key.', 'routing_required')
     const auto = body.model_tier === 'auto'
     if (auto && (!body.routing_key || !body.routing_task)) return fail(reply, 400, 'Для Авто нужны routing_key (UUID одного хода агента) и routing_task (исходная задача, до 4000 символов).', 'routing_required')
-    let slot = auto ? null : getManagedCode(body.model_tier as typeof MODEL_TIERS[number] | undefined)
+    let slot: ReturnType<typeof getManagedCode> | ReturnType<typeof getManagedWorker> = body.worker_role ? getManagedWorker(body.worker_role) : auto ? null : getManagedCode(body.model_tier as typeof MODEL_TIERS[number] | undefined)
+    if (body.worker_role && !slot) return fail(reply, 503, `Исполнитель «${body.worker_role}» не настроен. Назначьте ему модель в админке SinoutX.`, 'worker_not_configured')
     if (!auto && !slot && body.model_tier) return fail(reply, 503, `Уровень модели SinoutX «${body.model_tier}» не настроен. Выберите другой уровень или попросите администратора настроить его (админка → Ключи SinoutX → SinoutX Code).`, 'model_tier_not_configured')
     if (!auto && !slot) return fail(reply, 503, 'На этом сервере не настроена модель SinoutX (админка → Модель SinoutX).', 'model_not_configured')
 
     const userId = req.authUser!.id
-    const billed = isBillingEnabled()
+    const mode = await codeBillingState(prisma, userId)
+    const billed = mode.billed
+    const subscription = mode.mode === 'subscription'
+    if (subscription && !mode.subscriptionAvailable) {
+      return reply.status(402).send(budgetErrorBody(new BudgetError('budget_subscription_inactive',
+        'Подписка SinoutX Code закончилась. Выберите другой режим оплаты в настройках.')))
+    }
+    const funding = subscription ? 'subscription' : 'wallet'
+    const strictBudget = subscription || (config.CODE_BUDGET_ENABLED && billed && !mode.explicitMode)
+    if (strictBudget && !body.budget_key) return fail(reply, 400, 'Обновите SinoutX Code: для общего бюджета задачи нужен budget_key.', 'budget_key_required')
     // Checked BEFORE the call: the cheapest way not to pay for a runaway agent
     // is not to start it. A frozen account never gets this far — the global
     // guard refuses its POSTs with 402.
-    if (billed) {
+    if (billed && !subscription) {
       const check = await canSpend(prisma, userId)
       if (!check.ok) return fail(reply, 402, walletRefusal(check), check.reason)
     }
@@ -123,27 +170,39 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
     const workspaceId = await usageWorkspace(prisma, req)
     let resolvedTier = auto ? 'medium' : body.model_tier ?? 'medium'
     let routingFallback: string | undefined
+    let routingFailureReason: string | undefined
+    if (body.worker_role) {
+      try {
+        slot = await resolveWorkerModel({ userId, apiKeyId: req.authApiKeyId!, scope: req.authWorkspaceScope, routingKey: body.routing_key!, role: body.worker_role, initial: body.messages.at(-1)?.role === 'user' })
+      } catch (e) {
+        if (e instanceof RoutingError) return fail(reply, e.status, e.message, e.code)
+        return fail(reply, 503, 'Хранилище маршрутов исполнителей временно недоступно.', 'routing_unavailable')
+      }
+    }
     if (auto) {
       try {
-        const selected = await resolveAutoModel({ prisma, userId, apiKeyId: req.authApiKeyId!, scope: req.authWorkspaceScope, workspaceId: workspaceId ?? undefined, billed, routingKey: body.routing_key!, task: body.routing_task!, initial: body.messages.at(-1)?.role === 'user' })
+        const selected = await resolveAutoModel({ prisma, userId, apiKeyId: req.authApiKeyId!, scope: req.authWorkspaceScope, workspaceId: workspaceId ?? undefined, billed, routingKey: body.routing_key!, task: body.routing_task!, initial: body.messages.at(-1)?.role === 'user', budgetKey: strictBudget ? body.budget_key : undefined, funding, delegationRoles: availableDelegationRoles(body.tools) })
         slot = selected.slot
         resolvedTier = selected.tier
         routingFallback = selected.fallback
+        routingFailureReason = selected.failureReason
       } catch (e) {
+        if (e instanceof BudgetError) return reply.status(e.status).send(budgetErrorBody(e))
         if (e instanceof PriceCapError) return reply.status(e.status).send(priceCapErrorBody(e))
         if (e instanceof RoutingError) return fail(reply, e.status, e.message, e.code)
         return fail(reply, 503, 'Хранилище маршрутов временно недоступно. Повторите запрос с тем же routing_key.', 'routing_unavailable')
       }
       // The classifier has its own metered call. Re-check before spending more.
-      if (billed) {
+      if (billed && !subscription) {
         const check = await canSpend(prisma, userId)
         if (!check.ok) return fail(reply, 402, walletRefusal(check), check.reason)
       }
     }
     if (!slot) return fail(reply, 503, 'Выбранная модель не настроена.', 'model_tier_not_configured')
     const routingHeaders: Record<string, string> = {
-      'X-SinoutX-Model-Tier': resolvedTier,
+      ...(body.worker_role ? { 'X-SinoutX-Worker-Role': body.worker_role } : { 'X-SinoutX-Model-Tier': resolvedTier }),
       ...(routingFallback ? { 'X-SinoutX-Routing-Fallback': routingFallback } : {}),
+      ...(routingFailureReason ? { 'X-SinoutX-Routing-Reason': routingFailureReason } : {}),
     }
     reply.headers(routingHeaders)
     const usage: TokenUsage = emptyUsage()
@@ -152,6 +211,20 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
 
     const forward: Record<string, unknown> = {}
     for (const k of FORWARDED) if (body[k] !== undefined) forward[k] = body[k]
+    const baseUrl = (slot.baseUrl || providerBaseUrl(slot.provider as AISettings['provider'])).replace(/\/$/, '')
+    let reservation: Awaited<ReturnType<typeof reserveCodeBudget>> | undefined
+    if (strictBudget) {
+      try {
+        const quote = quoteCodeRequest(baseUrl, slot.maxPrice, forward)
+        forward.max_tokens = quote.maxOutput
+        delete forward.max_completion_tokens
+        reservation = await reserveCodeBudget(prisma, userId, body.budget_key!, quote, slot.model,
+          body.worker_role ? `code_${body.worker_role}` : 'code', undefined, funding)
+      } catch (e) {
+        if (e instanceof BudgetError) return reply.status(e.status).send(budgetErrorBody(e))
+        throw e
+      }
+    }
 
     // The client hanging up must stop the provider too — otherwise an aborted
     // step keeps generating, and billing, until the model is done.
@@ -159,9 +232,13 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
     reply.raw.on('close', () => { if (!reply.raw.writableFinished) ctrl.abort() })
     const timeout = setTimeout(() => ctrl.abort(), 600_000)
 
-    const record = () => {
+    let recorded = false
+    const record = async () => {
       clearTimeout(timeout)
-      void recordUsage(prisma, {
+      if (recorded) return
+      recorded = true
+      await recordUsage(prisma, {
+        budgetReservationId: reservation?.id,
         workspaceId: workspaceId ?? undefined,
         userId,
         provider: `sinoutx:${slot.provider}`,
@@ -169,7 +246,7 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
         // Without billing the tokens are still counted, but nobody is charged:
         // on a self-hosted instance the key is the admin's own.
         managed: billed,
-        source: 'code',
+        source: body.worker_role ? `code_${body.worker_role}` : 'code',
       }, usage)
     }
 
@@ -191,7 +268,7 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
         try {
           first = await events.next()
         } catch (e) {
-          record()
+          await record()
           const err = e as { status?: number; message?: string }
           return fail(reply, upstreamStatus(err.status ?? 502), upstreamMessage(err.message ?? String(e)))
         }
@@ -213,7 +290,7 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
           if (!ctrl.signal.aborted) write({ error: { message: upstreamMessage((e as Error).message ?? String(e)) } })
         } finally {
           raw.end()
-          record()
+          await record()
         }
         return
       }
@@ -237,12 +314,12 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
           if (ch.finish_reason) finish = ch.finish_reason
         }
       } catch (e) {
-        record()
+        await record()
         const err = e as { status?: number; message?: string }
         return fail(reply, upstreamStatus(err.status ?? 502), upstreamMessage(err.message ?? String(e)))
       }
       addUsage(usage, { inputTokens: u.input, cachedInputTokens: u.cacheRead, outputTokens: u.output })
-      record()
+      await record()
       return reply.send({
         id: 'chatcmpl-anthropic', object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: slot.model,
         choices: [{ index: 0, message: { role: 'assistant', content: content || null, ...(calls.length ? { tool_calls: calls } : {}) }, finish_reason: finish ?? 'stop' }],
@@ -251,13 +328,14 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
     }
 
     // ── OpenAI-compatible: pass through ─────────────────────────────────────
-    const baseUrl = (slot.baseUrl || providerBaseUrl(slot.provider as AISettings['provider'])).replace(/\/$/, '')
     if (!baseUrl) {
       clearTimeout(timeout)
       return fail(reply, 503, 'У модели SinoutX не задан адрес поставщика (админка → Модель SinoutX).', 'model_not_configured')
     }
 
-    const send = (withUsage: boolean) => fetch(`${baseUrl}/chat/completions`, {
+    const send = async (withUsage: boolean) => {
+      if (reservation) await markCodeBudget(prisma, reservation.id, 'in_flight')
+      return fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -274,27 +352,31 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
         // compatible client already skips.
         ...(stream && withUsage ? { stream_options: { include_usage: true } } : {}),
         ...openRouterPriceCap(baseUrl, billed || slot.maxPrice != null, slot.maxPrice),
+        ...(reservation ? { provider: { ...((openRouterPriceCap(baseUrl, true, slot.maxPrice) as { provider: object }).provider), require_parameters: true } } : {}),
       }),
       signal: ctrl.signal,
-    })
+      })
+    }
 
     let upstream: Response
     try {
       upstream = await send(true)
       if (!upstream.ok) {
         const err = await upstream.text()
-        if (isPriceCapRejection(err)) { clearTimeout(timeout); const e = new PriceCapError(slot.model, slot.maxPrice, resolvedTier); return reply.status(e.status).send(priceCapErrorBody(e)) }
+        if (isPriceCapRejection(err)) { clearTimeout(timeout); if (reservation) await releaseCodeBudget(prisma, reservation); const e = new PriceCapError(slot.model, slot.maxPrice, resolvedTier); return reply.status(e.status).send(priceCapErrorBody(e)) }
         if (upstream.status === 400 && /stream_options|include_usage/i.test(err)) upstream = await send(false)
-        else { clearTimeout(timeout); return fail(reply, upstreamStatus(upstream.status), upstreamMessage(err)) }
+        else { clearTimeout(timeout); if (reservation) { if (isPreInferenceRejection(upstream.status)) await releaseCodeBudget(prisma, reservation); else await markCodeBudget(prisma, reservation.id, 'uncertain') }; return fail(reply, upstreamStatus(upstream.status), upstreamMessage(err)) }
       }
       if (!upstream.ok) {
         clearTimeout(timeout)
+        if (reservation) { if (isPreInferenceRejection(upstream.status)) await releaseCodeBudget(prisma, reservation); else await markCodeBudget(prisma, reservation.id, 'uncertain') }
         const err = await upstream.text()
         if (isPriceCapRejection(err)) { const e = new PriceCapError(slot.model, slot.maxPrice, resolvedTier); return reply.status(e.status).send(priceCapErrorBody(e)) }
         return fail(reply, upstreamStatus(upstream.status), upstreamMessage(err))
       }
     } catch (e) {
       clearTimeout(timeout)
+      if (reservation) await markCodeBudget(prisma, reservation.id, 'uncertain')
       if (ctrl.signal.aborted) return
       return fail(reply, 502, `Поставщик модели недоступен: ${(e as Error).message}`)
     }
@@ -305,13 +387,16 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
         const j = JSON.parse(text) as { usage?: Record<string, unknown>; error?: unknown }
         if (j.error && isPriceCapRejection(JSON.stringify(j.error))) {
           clearTimeout(timeout)
+          const receipt = parseOpenAIUsage(j.usage)
+          if (receipt) { addUsage(usage, receipt); await record() }
+          else if (reservation) await releaseCodeBudget(prisma, reservation)
           const e = new PriceCapError(slot.model, slot.maxPrice, resolvedTier)
           return reply.status(e.status).send(priceCapErrorBody(e))
         }
         const u = parseOpenAIUsage(j.usage)
         if (u) addUsage(usage, u)
       } catch { /* the client gets it as is */ }
-      record()
+      await record()
       return reply.status(200).header('Content-Type', 'application/json').send(text)
     }
 
@@ -353,7 +438,9 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
               const chunk = JSON.parse(data) as { usage?: Record<string, unknown>; choices?: unknown[] }
               const u = parseOpenAIUsage(chunk.usage ?? undefined)
               if (u) {
-                addUsage(usage, u)
+                // One upstream call: usage frames are snapshots, not separate
+                // paid calls. Repeated final frames must not double-charge.
+                Object.assign(usage, emptyUsage(), { costUsd: undefined }, u, { calls: 1 })
                 isUsageOnly = !chunk.choices || chunk.choices.length === 0
               }
             } catch { /* keep-alive or a comment line */ }
@@ -362,12 +449,21 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
           raw.write(event)
         }
       }
-      if (buffer.trim()) raw.write(buffer)
+      if (buffer.trim()) {
+        for (const line of buffer.split('\n')) if (line.startsWith('data:')) {
+          try {
+            const chunk = JSON.parse(line.slice(5).trim()) as { usage?: Record<string, unknown> }
+            const u = parseOpenAIUsage(chunk.usage)
+            if (u) Object.assign(usage, emptyUsage(), { costUsd: undefined }, u, { calls: 1 })
+          } catch { /* incomplete frame: keep the hold if usage is unknown */ }
+        }
+        raw.write(buffer)
+      }
     } catch (e) {
       if (!ctrl.signal.aborted) raw.write(`data: ${JSON.stringify({ error: { message: `Обрыв потока поставщика: ${(e as Error).message}` } })}\n\n`)
     } finally {
       raw.end()
-      record()
+      await record()
     }
   })
 }

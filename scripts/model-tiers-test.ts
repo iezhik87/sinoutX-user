@@ -12,8 +12,9 @@ async function main() {
     OPENROUTER_MAX_PROMPT_USD: '0.25', OPENROUTER_MAX_COMPLETION_USD: '0.7',
   })
   const { default: Fastify } = await import('fastify')
-  const { primeManaged, saveManaged, managedForAdmin, getManagedCode, getManagedKey } = await import('../packages/backend/src/lib/managed.js')
+  const { primeManaged, saveManaged, managedForAdmin, getManagedCode, getManagedKey, getManagedWorker, WORKER_ROLES, WORKER_SLOTS } = await import('../packages/backend/src/lib/managed.js')
   const { llmRoutes } = await import('../packages/backend/src/modules/llm/llm.routes.js')
+  const { availableDelegationRoles } = await import('../packages/backend/src/modules/llm/model-routing.js')
   const { aiSettingsRoutes } = await import('../packages/backend/src/modules/ai/ai-settings.routes.js')
   const { adminRoutes } = await import('../packages/backend/src/modules/admin/admin.routes.js')
   const { redis } = await import('../packages/backend/src/lib/redis.js')
@@ -42,6 +43,8 @@ async function main() {
 
   let routerCalls = 0
   let routerAnswer = 'light'
+  let routerShape: 'ok' | 'empty' | 'invalid' | 'truncated' | 'truncated_complete' = 'ok'
+  let routerSystem = ''
   let routerFails = false
   let routerHangs = false
   let lastForward: any
@@ -82,10 +85,14 @@ async function main() {
     }
     if (body.model === 'router') {
       routerCalls++
+      routerSystem = body.messages[0].content
+      assert.ok(body.max_tokens > 100 && body.max_tokens <= 512, 'classifier output must fit the observed response within a finite budget')
       if (routerHangs) await new Promise((_resolve, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }))
       if (routerFails) return new Response('unavailable', { status: 503 })
+      // Reproduce a provider that cannot finish the routing JSON in 100 tokens.
+      if (routerShape === 'ok' && body.max_tokens < 256) return new Response(JSON.stringify({ choices: [{ message: { content: '{"tier":' }, finish_reason: 'length' }], usage: { prompt_tokens: 12, completion_tokens: body.max_tokens } }))
       await new Promise((r) => setTimeout(r, 10))
-      return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ tier: routerAnswer }) } }], usage: { prompt_tokens: 12, completion_tokens: 4, cost: 0.0001 } }))
+      return new Response(JSON.stringify({ choices: [{ message: { content: routerShape === 'empty' ? '' : routerShape === 'invalid' ? 'not JSON' : routerShape === 'truncated' ? '{"tier":' : JSON.stringify({ tier: routerAnswer }) }, finish_reason: routerShape.startsWith('truncated') ? 'length' : 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 4, cost: 0.0001 } }))
     }
     lastForward = body
     const usage = { prompt_tokens: 30, completion_tokens: 5, cost: 0.0002 }
@@ -110,7 +117,7 @@ async function main() {
     assert.equal(getManagedCode()?.model, 'old-code')
     assert.equal(getManagedCode('medium')?.model, 'old-code')
     assert.equal(getManagedCode('light'), null)
-    assert.deepEqual((await app.inject('/llm/model-tiers')).json(), { tiers: [{ id: 'auto', configured: false }, { id: 'light', configured: false }, { id: 'medium', configured: true }, { id: 'strong', configured: false }] })
+    assert.deepEqual((await app.inject('/llm/model-tiers')).json().tiers, [{ id: 'auto', configured: false }, { id: 'light', configured: false }, { id: 'medium', configured: true }, { id: 'strong', configured: false }])
     assert.equal((await app.inject({ url: '/llm/model-tiers', headers: { 'x-auth-mode': 'jwt' } })).statusCode, 401)
     assert.equal((await ask({}, { 'x-auth-mode': 'jwt' })).statusCode, 401)
     check('legacy config, capability endpoint and API-key requirement')
@@ -139,6 +146,48 @@ async function main() {
     assert.equal(getManagedCode('light')?.apiKey, 'light-key')
     assert.equal(getManagedCode()?.model, 'old-code')
     check('admin saves every tier, encryption, reload and partial patch preserve legacy keys')
+
+    // Specialties are independent slots, not aliases for the strategist's tier.
+    assert.equal((await ask({ worker_role: 'research', routing_key: randomUUID() })).json().error.code, 'worker_not_configured')
+    assert.equal((await ask({ worker_role: 'unknown', routing_key: randomUUID() })).statusCode, 400)
+    assert.equal((await ask({ worker_role: 'research', model_tier: 'strong', routing_key: randomUUID() })).json().error.code, 'worker_routing_conflict')
+    const workerPatch = Object.fromEntries(WORKER_ROLES.map(role => [WORKER_SLOTS[role], { provider: 'openai', model: `worker-${role}`, apiKey: `secret-${role}`, baseUrl: 'https://fake.test/workers' }]))
+    const savedWorkers = await app.inject({ method: 'PATCH', url: '/admin/managed', headers: { 'x-api-key': 'test' }, payload: workerPatch })
+    assert.equal(savedWorkers.statusCode, 200, savedWorkers.body)
+    assert.equal(savedWorkers.body.includes('secret-'), false)
+    await primeManaged(prisma)
+    for (const role of WORKER_ROLES) {
+      assert.equal(getManagedWorker(role)?.apiKey, `secret-${role}`)
+      assert.ok(stored[WORKER_SLOTS[role]].apiKey.startsWith('enc:v1:'))
+      const routing_key = randomUUID(), beforeRouter = routerCalls
+      for (const stream of [false, true]) {
+        const r = await ask({ worker_role: role, routing_key, stream, model: 'evil', provider: { order: ['evil'] } })
+        assert.equal(r.statusCode, 200, r.body)
+        assert.match(r.body, new RegExp(`worker-${role}`))
+        assert.equal(r.headers['x-sinoutx-worker-role'], role)
+        assert.equal(r.headers['x-sinoutx-model-tier'], undefined)
+        assert.equal(lastForward.worker_role, undefined)
+        assert.equal(lastForward.provider, undefined)
+        assert.equal(rows.at(-1).source, `code_${role}`)
+        assert.equal(rows.at(-1).model, `worker-${role}`)
+      }
+      assert.equal(routerCalls, beforeRouter)
+      assert.ok(activePricingSlots().some(s => s.slot === WORKER_SLOTS[role]))
+    }
+    const workerKey = randomUUID()
+    assert.equal((await ask({ worker_role: 'coding', routing_key: workerKey })).statusCode, 200)
+    await saveManaged(prisma, { codeCoding: { model: 'worker-coding-v2' } })
+    const beforeChanged = providerRequests.length
+    assert.equal((await ask({ worker_role: 'coding', routing_key: workerKey })).json().error.code, 'model_route_changed')
+    assert.equal((await ask({ worker_role: 'review', routing_key: workerKey })).json().error.code, 'model_route_changed')
+    assert.equal(providerRequests.length, beforeChanged)
+    assert.equal((await ask({ worker_role: 'coding', routing_key: randomUUID(), messages: [{ role: 'tool', content: 'done', tool_call_id: 'x' }] })).json().error.code, 'model_route_expired')
+    const probeWorker = await app.inject({ method: 'POST', url: '/ai/settings/test', payload: { slot: 'codeDocuments', provider: 'openai', baseUrl: 'https://fake.test' } })
+    assert.equal(probeWorker.json().ok, true)
+    assert.equal(lastAuthorization, 'Bearer secret-documents')
+    assert.equal((await app.inject({ method: 'POST', url: '/ai/settings/test', headers: { 'x-role': 'user' }, payload: { slot: 'codeDocuments', provider: 'openai' } })).statusCode, 403)
+    assert.equal((await app.inject('/llm/model-tiers')).json().specialists.filter((r: any) => r.configured).length, 5)
+    check('all five specialties have encrypted independent slots, real JSON/SSE, no classifier, usage/pricing, pinned models and protected admin probes')
 
     for (const [tier, model] of [['light', 'light-model-v2'], ['medium', 'old-code'], ['strong', 'strong-model']]) {
       const r = await ask({ model_tier: tier, model: 'client-override', provider: { order: ['evil'] }, models: ['evil'], reasoning_effort: 'high', routing_task: 'private', routing_key: randomUUID() })
@@ -182,6 +231,27 @@ async function main() {
     assert.equal((await app.inject({ method: 'POST', url: '/ai/settings/test', headers: { 'x-role': 'user' }, payload: { slot: 'codeLight', provider: 'openai' } })).statusCode, 403)
     check('admin model listing inherits same-provider key; regular users cannot use it')
 
+    // Client capability is intersected with configured specialties, never inferred from task text.
+    const taskTools = [{ type: 'function', function: { name: 'task', parameters: { type: 'object', properties: { role: { type: 'string', enum: ['coding', 'review', 'unknown'] } } } } }]
+    assert.deepEqual(availableDelegationRoles(undefined), [])
+    assert.deepEqual(availableDelegationRoles([{ type: 'function', function: { name: 'task', parameters: { type: 'object' } } }]), [])
+    assert.deepEqual(availableDelegationRoles(taskTools), ['coding', 'review'])
+    await saveManaged(prisma, { codeReview: { model: '' } })
+    assert.deepEqual(availableDelegationRoles(taskTools), ['coding'])
+    await saveManaged(prisma, { codeReview: { model: 'worker-review' } })
+    const delegatedAuto = { model_tier: 'auto', routing_key: randomUUID(), routing_task: 'Implement and independently review a small change', tools: taskTools }
+    const delegationStart = routerCalls
+    const delegated = await ask(delegatedAuto)
+    assert.equal(delegated.statusCode, 200, delegated.body)
+    assert.equal(delegated.json().model, 'light-model-v2')
+    assert.match(routerSystem, /Verified specialist roles.*\["coding","review"\]/)
+    assert.doesNotMatch(routerSystem, /unknown/)
+    assert.equal((await ask({ ...delegatedAuto, tools: [], messages: [{ role: 'tool', content: 'Done', tool_call_id: 'call' }] })).json().model, 'light-model-v2')
+    assert.equal(routerCalls, delegationStart + 1)
+    assert.equal((await ask({ model_tier: 'medium', tools: taskTools })).json().model, 'old-code')
+    assert.equal(routerCalls, delegationStart + 1)
+    check('Auto receives only advertised configured roles, pins across capability changes; explicit tier skips classifier')
+
     const routingKey = randomUUID()
     const auto = { model_tier: 'auto', routing_key: routingKey, routing_task: 'Fix a typo' }
     setBillingMode(true)
@@ -190,6 +260,7 @@ async function main() {
     assert.equal(initial.statusCode, 200)
     assert.equal(initial.json().model, 'light-model-v2')
     assert.equal(routerCalls, start + 1)
+    assert.match(routerSystem, /No verified specialist roles/)
     assert.equal(rows.at(-2).source, 'code_router')
     assert.equal(rows.at(-2).model, 'router')
     assert.equal(rows.at(-2).managed, true)
@@ -224,6 +295,7 @@ async function main() {
     assert.equal(fallback.statusCode, 200)
     assert.equal(fallback.headers['x-sinoutx-model-tier'], 'medium')
     assert.equal(fallback.headers['x-sinoutx-routing-fallback'], 'router_failed')
+    assert.equal(fallback.headers['x-sinoutx-routing-reason'], 'http_503')
     assert.match(fallback.body, /old-code/)
     check('router failure explicitly reports medium fallback in SSE headers')
 
@@ -233,8 +305,23 @@ async function main() {
     const timedOut = await ask({ ...auto, routing_key: randomUUID() })
     assert.equal(timedOut.statusCode, 200)
     assert.equal(timedOut.headers['x-sinoutx-routing-fallback'], 'router_failed')
+    assert.equal(timedOut.headers['x-sinoutx-routing-reason'], 'timeout')
     assert.ok(Date.now() - timedOutAt >= 7900 && Date.now() - timedOutAt < 11000)
     routerHangs = false
+    for (const [shape, reason] of [['empty', 'empty_response'], ['invalid', 'invalid_response'], ['truncated', 'truncated_response']] as const) {
+      routerShape = shape
+      const brokenRoute = { ...auto, routing_key: randomUUID() }, beforeBroken = routerCalls
+      const broken = await ask(brokenRoute)
+      assert.equal(broken.headers['x-sinoutx-routing-reason'], reason)
+      const pinnedBroken = await ask({ ...brokenRoute, messages: [{ role: 'tool', content: 'Done' }] })
+      assert.equal(pinnedBroken.headers['x-sinoutx-routing-reason'], reason)
+      assert.equal(routerCalls, beforeBroken + 1)
+    }
+    routerShape = 'truncated_complete'
+    const completeTier = await ask({ ...auto, routing_key: randomUUID() })
+    assert.equal(completeTier.headers['x-sinoutx-routing-fallback'], undefined)
+    routerShape = 'ok'
+    check('safe classifier failure reasons distinguish HTTP/timeout/truncated/invalid/empty and remain pinned without another call')
     routerFails = true
     ;(redis as any).status = 'end'
     assert.equal((await ask(auto)).json().error.code, 'routing_unavailable')

@@ -29,7 +29,7 @@ const MEMORY_GUIDE = `# SinoutX как твоя память — руковод�
 SinoutX — твоя постоянная память и рабочее пространство. Подключился → действуй так.
 
 ## На входе сессии
-1. \`sinout_setup_memory\` — гарантирует твой воркспейс + модуль «Память», вернёт реестры со схемой полей.
+1. \`sinout_setup_memory\` — гарантирует твой воркспейс и память агента, вернёт реестры со схемой полей.
 2. Прочитай Ядро: ресурс \`sinout://memory/{workspaceId}/core\` или \`sinout_recall\` по теме.
 
 ## Как устроена память (реестры модуля «Память»)
@@ -66,11 +66,11 @@ export function registerResources(server: McpServer) {
       const wsId = workspaceId as string
       const projects = (await api.projects.listByWorkspace(wsId)) as Record<string, unknown>[]
       const proj = projects.find((p) => p.moduleId === 'memory')
-      if (!proj) return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text: '_Memory module not installed — call sinout_setup_memory._' }] }
+      if (!proj) return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text: '_Agent memory is empty — call sinout_setup_memory._' }] }
       const cols = (await api.collections.listByProject(proj.id as string)) as Record<string, unknown>[]
       const core = cols.find((c) => c.key === 'core')
       const recs = core ? ((await api.collections.records(core.id as string)) as Record<string, unknown>[]) : []
-      const lines = ['# Core memory', ...recs.map((r) => { const d = (r.data ?? {}) as Record<string, unknown>; return `- **${d.key ?? ''}**: ${d.content ?? ''}` })]
+      const lines = ['# Core memory', ...recs.filter(r => !(r.data as Record<string, unknown>)?._superseded).map((r) => { const d = (r.data ?? {}) as Record<string, unknown>; return `- **${d.key ?? ''}**: ${d.content ?? ''}` })]
       return { contents: [{ uri: uri.href, mimeType: 'text/markdown', text: recs.length ? lines.join('\n') : '# Core memory\n_empty — populate with sinout_remember(kind:"core")_' }] }
     },
   )

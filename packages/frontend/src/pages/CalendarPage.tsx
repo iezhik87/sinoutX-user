@@ -1,664 +1,168 @@
-import { useState, useRef, useCallback } from 'react'
-import { stripLeadingEmoji } from '@/lib/displayText'
-import { useParams } from 'react-router-dom'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useState, useRef } from 'react'
+import { useParams, useSearchParams } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import FullCalendar from '@fullcalendar/react'
 import dayGridPlugin from '@fullcalendar/daygrid'
 import timeGridPlugin from '@fullcalendar/timegrid'
-import interactionPlugin, { type DateClickArg } from '@fullcalendar/interaction'
-import type { EventClickArg, EventDropArg } from '@fullcalendar/core'
-import { Plus, Loader2, MapPin, Calendar as CalIcon, CheckSquare, StickyNote, CalendarDays, ChevronDown } from 'lucide-react'
-import { calendarApi, taskApi, noteApi, projectApi, type CalendarEvent, type Project, type Task } from '@/api/client'
-import { TaskEditModal } from '@/components/tasks/TaskEditModal'
+import interactionPlugin from '@fullcalendar/interaction'
+import type { EventDropArg } from '@fullcalendar/core'
+import { calendarApi, taskApi, projectApi, noteApi, type AgendaItem, type CalendarEvent, type Task } from '@/api/client'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { Header } from '@/components/layout/Header'
 import { Modal } from '@/components/common/Modal'
-import { cn } from '@/lib/utils'
-import { format } from 'date-fns'
-import { getDateLocale } from '@/i18n/dateLocale'
-import { useT } from '@/i18n'
+import { ReminderFields } from '@/components/common/ReminderFields'
+import { TaskEditModal } from '@/components/tasks/TaskEditModal'
+import { browserTimeZone, localDateTime, recurrenceOptions, savedDate } from '@/lib/planning'
 import { useLanguageStore } from '@/stores/languageStore'
-import { FolderKanban } from 'lucide-react'
 
-type QuickType = 'task' | 'note' | 'event'
-
-function nextOccurrence(date: Date, rule: string): Date {
-  const d = new Date(date)
-  switch (rule) {
-    case 'daily':    d.setDate(d.getDate() + 1); break
-    case 'weekly':   d.setDate(d.getDate() + 7); break
-    case 'biweekly': d.setDate(d.getDate() + 14); break
-    case 'monthly':  d.setMonth(d.getMonth() + 1); break
-    case 'yearly':   d.setFullYear(d.getFullYear() + 1); break
-    case 'weekdays': {
-      d.setDate(d.getDate() + 1)
-      while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1)
-      break
-    }
-    default: d.setDate(d.getDate() + 7)
-  }
-  return d
+const labels = { task: 'Задачи', event: 'События', reminder: 'Напоминания' }
+const colors = { task: '#6366f1', event: '#059669', reminder: '#d97706' }
+const errorText = (e: unknown) => e instanceof Error ? e.message : 'Не удалось сохранить изменения'
+function calendarDate(value: string, zone: string) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(value))
 }
-
-function expandRecurringDates(startIso: string, rule: string, viewStart: Date, viewEnd: Date): Date[] {
-  const result: Date[] = []
-  let cur = new Date(startIso)
-  // rewind to view range if original start is before it
-  let safetyLimit = 0
-  while (cur < viewStart && safetyLimit++ < 3000) {
-    cur = nextOccurrence(cur, rule)
-  }
-  safetyLimit = 0
-  while (cur <= viewEnd && safetyLimit++ < 500) {
-    if (cur >= viewStart) result.push(new Date(cur))
-    cur = nextOccurrence(cur, rule)
-  }
-  return result
-}
-
-function toLocalDatetime(dateStr: string, allDay: boolean): string {
-  if (allDay) return `${dateStr.slice(0, 10)}T09:00`
-  return dateStr.slice(0, 16)
-}
+function nextDay(value: string) { const d = new Date(`${value}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + 1); return d.toISOString().slice(0, 10) }
 
 export function CalendarPage() {
   const { projectId } = useParams<{ projectId: string }>()
-  const { currentWorkspaceId } = useWorkspaceStore()
+  const workspaceId = useWorkspaceStore(s => s.currentWorkspaceId)
+  const language = useLanguageStore(s => s.language)
   const qc = useQueryClient()
+  const [params] = useSearchParams()
+  const date = params.get('date') ?? ''
+  const initialDate = /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) ? date : undefined
   const calendarRef = useRef<FullCalendar>(null)
-  const t = useT()
-  const { language } = useLanguageStore()
-
-  // Project-level event creation modal
-  const [createModal, setCreateModal] = useState<{ open: boolean; start?: string; end?: string }>({ open: false })
-  const [detailEvent, setDetailEvent] = useState<CalendarEvent | null>(null)
-  const [form, setForm] = useState({ title: '', start: '', end: '', allDay: false, color: '#6366f1', location: '' })
-
-  // Global quick-create modal (task / note / event)
-  const [quickModal, setQuickModal] = useState<{ open: boolean; date: string; allDay: boolean } | null>(null)
-
-  // Task detail
-  const [selectedTask, setSelectedTask] = useState<Task | null>(null)
-  const [taskLoading, setTaskLoading] = useState(false)
-
-  // Current visible date range (for recurring expansion)
-  const now = new Date()
-  const [viewRange, setViewRange] = useState<{ start: Date; end: Date }>({
-    start: new Date(now.getFullYear(), now.getMonth(), 1),
-    end: new Date(now.getFullYear(), now.getMonth() + 2, 0),
+  const [range, setRange] = useState(() => { const n = new Date(); return { from: new Date(n.getFullYear(), n.getMonth(), 1).toISOString(), to: new Date(n.getFullYear(), n.getMonth() + 1, 1).toISOString() } })
+  const [includeClosed, setIncludeClosed] = useState(false)
+  const [types, setTypes] = useState({ task: true, event: true, reminder: true })
+  const [projectFilter, setProjectFilter] = useState('')
+  const [search, setSearch] = useState('')
+  const [list, setList] = useState(false)
+  const [error, setError] = useState('')
+  const [task, setTask] = useState<Task | null>(null)
+  const [editor, setEditor] = useState<{ start: string; event?: CalendarEvent } | null>(null)
+  const [loadingItem, setLoadingItem] = useState(false)
+  const projects = useQuery({ queryKey: ['projects', workspaceId], queryFn: () => projectApi.listByWorkspace(workspaceId!), enabled: !!workspaceId })
+  const agenda = useQuery({
+    queryKey: ['calendar-agenda', workspaceId, projectId, range, includeClosed],
+    queryFn: () => calendarApi.agenda({ workspaceId: workspaceId ?? undefined, projectId, ...range, includeClosed, timeZone: browserTimeZone() }),
+    enabled: !!(workspaceId || projectId), refetchInterval: 60000,
   })
-  const handleDatesSet = useCallback((info: { start: Date; end: Date }) => {
-    setViewRange({ start: info.start, end: info.end })
-  }, [])
-
-  const { data: events = [], isLoading } = useQuery({
-    queryKey: ['events', projectId, currentWorkspaceId],
-    queryFn: () => calendarApi.list({ projectId, workspaceId: currentWorkspaceId ?? undefined }),
-    enabled: !!(projectId || currentWorkspaceId),
-  })
-
-  const { data: tasksData } = useQuery({
-    queryKey: ['tasks-calendar', projectId, currentWorkspaceId],
-    queryFn: () => taskApi.list({
-      ...(projectId ? { projectId } : { workspaceId: currentWorkspaceId ?? undefined }),
-      limit: 200,
-    }),
-    enabled: !!(projectId || currentWorkspaceId),
-    staleTime: 0,
-    refetchOnMount: true,
-    refetchOnWindowFocus: true,
-  })
-
-  const PRIORITY_COLORS: Record<string, string> = {
-    URGENT: '#ef4444', HIGH: '#f97316', MEDIUM: '#6366f1', LOW: '#64748b',
+  const refresh = () => { void qc.invalidateQueries({ queryKey: ['calendar-agenda'] }); void qc.invalidateQueries({ queryKey: ['tasks'] }); void qc.invalidateQueries({ queryKey: ['events'] }) }
+  const items = (agenda.data?.items ?? []).filter(i => types[i.kind] && (!projectFilter || i.projectId === projectFilter) && i.title.toLocaleLowerCase().includes(search.toLocaleLowerCase()))
+  async function openItem(item: AgendaItem) {
+    setLoadingItem(true); setError('')
+    try {
+      if (item.entityType === 'task') setTask(await taskApi.getById(item.entityId))
+      else { const event = await calendarApi.getById(item.entityId); setEditor({ start: event.startAt, event }) }
+    } catch (e) { setError(errorText(e)) } finally { setLoadingItem(false) }
   }
-
-  const taskEvents = (tasksData?.items ?? [])
-    .filter((task) => !!(task.startDate || task.dueDate))
-    .flatMap((task) => {
-      const startIso = task.startDate ?? task.dueDate!
-      const bg = PRIORITY_COLORS[task.priority] ?? '#6366f1'
-      const baseColor = task.status === 'DONE' ? '#334155' : bg
-
-      function makeEvent(startStr: string, idx?: number) {
-        let end: string | undefined
-        if (task.startDate && task.dueDate && task.startDate !== task.dueDate && idx === undefined) {
-          const d = new Date(task.dueDate)
-          d.setDate(d.getDate() + 1)
-          end = d.toISOString()
-        }
-        return {
-          id: idx !== undefined ? `task-${task.id}-r${idx}` : `task-${task.id}`,
-          title: `☑ ${stripLeadingEmoji(task.title)}`,
-          start: startStr,
-          end,
-          allDay: true,
-          backgroundColor: baseColor,
-          borderColor: 'transparent',
-          textColor: '#ffffff',
-          extendedProps: { isTask: true, taskId: task.id, status: task.status, priority: task.priority },
-        }
-      }
-
-      if (task.isRecurring && task.recurrenceRule) {
-        return expandRecurringDates(startIso, task.recurrenceRule, viewRange.start, viewRange.end)
-          .map((d, i) => makeEvent(d.toISOString(), i))
-      }
-      return [makeEvent(startIso)]
-    })
-
-  const createEvent = useMutation({
-    mutationFn: () =>
-      calendarApi.create({
-        projectId: projectId!,
-        title: form.title,
-        startAt: new Date(form.start).toISOString(),
-        endAt: form.end ? new Date(form.end).toISOString() : undefined,
-        allDay: form.allDay,
-        color: form.color,
-        location: form.location || undefined,
-      }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['events'] })
-      setCreateModal({ open: false })
-      setForm({ title: '', start: '', end: '', allDay: false, color: '#6366f1', location: '' })
-    },
-  })
-
-  const deleteEvent = useMutation({
-    mutationFn: (id: string) => calendarApi.delete(id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['events'] })
-      setDetailEvent(null)
-    },
-  })
-
-  const updateEvent = useMutation({
-    mutationFn: ({ id, startAt, endAt }: { id: string; startAt: string; endAt?: string }) =>
-      calendarApi.update(id, { startAt, endAt: endAt ?? null }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['events'] }),
-  })
-
-  const calEvents = events.flatMap((e) => {
-    function makeCalEvent(startStr: string, endStr?: string, idx?: number) {
-      return {
-        id: idx !== undefined ? `${e.id}-r${idx}` : e.id,
-        title: e.title,
-        start: startStr,
-        end: endStr,
-        allDay: e.allDay,
-        backgroundColor: e.color ?? '#6366f1',
-        borderColor: e.color ?? '#6366f1',
-        extendedProps: { projectName: e.project?.name, location: e.location, eventId: e.id },
-      }
-    }
-    if (e.isRecurring && e.recurrenceRule) {
-      return expandRecurringDates(e.startAt, e.recurrenceRule, viewRange.start, viewRange.end)
-        .map((d, i) => {
-          const duration = e.endAt ? new Date(e.endAt).getTime() - new Date(e.startAt).getTime() : 0
-          const end = duration > 0 ? new Date(d.getTime() + duration).toISOString() : undefined
-          return makeCalEvent(d.toISOString(), end, i)
-        })
-    }
-    return [makeCalEvent(e.startAt, e.endAt ?? undefined)]
-  })
-
-  const fcEvents = [...calEvents, ...taskEvents]
-
-  const handleDateClick = (arg: DateClickArg) => {
-    if (projectId) {
-      setForm((f) => ({ ...f, start: arg.dateStr, end: '' }))
-      setCreateModal({ open: true, start: arg.dateStr })
-    } else {
-      setQuickModal({ open: true, date: arg.dateStr, allDay: arg.allDay })
-    }
+  async function move(arg: EventDropArg) {
+    const item = arg.event.extendedProps.item as AgendaItem
+    try {
+      const data = { moveDays: arg.delta.days, moveMilliseconds: arg.delta.milliseconds }
+      if (item.entityType === 'task') await taskApi.update(item.entityId, data)
+      else await calendarApi.update(item.entityId, data)
+      refresh()
+    } catch (e) { arg.revert(); setError(errorText(e)) }
   }
-
-  const handleEventClick = async (arg: EventClickArg) => {
-    const id = arg.event.id
-    if (id.startsWith('task-')) {
-      const taskId = (arg.event.extendedProps.taskId as string) ?? id.replace('task-', '').replace(/-r\d+$/, '')
-      setTaskLoading(true)
-      try {
-        const task = await taskApi.getById(taskId)
-        setSelectedTask(task)
-      } finally {
-        setTaskLoading(false)
-      }
-      return
-    }
-    const eventId = (arg.event.extendedProps.eventId as string) ?? id.replace(/-r\d+$/, '')
-    const ev = events.find((e) => e.id === eventId)
-    if (ev) setDetailEvent(ev)
-  }
-
-  const handleEventDrop = (arg: EventDropArg) => {
-    updateEvent.mutate({
-      id: arg.event.id,
-      startAt: arg.event.startStr,
-      endAt: arg.event.endStr || undefined,
-    })
-  }
-
-  return (
-    <div className="flex flex-col h-full">
-      <Header
-        title={t.calendar.title}
-        actions={
-          projectId ? (
-            <button onClick={() => setCreateModal({ open: true })} className="btn-primary">
-              <Plus size={14} /> {t.calendar.newEvent}
-            </button>
-          ) : undefined
-        }
-      />
-
-      <div className="flex-1 overflow-y-auto p-4">
-        {isLoading ? (
-          <div className="flex items-center justify-center h-full">
-            <Loader2 size={24} className="animate-spin text-primary-500" />
-          </div>
-        ) : (
-          <div className="calendar-wrapper h-full">
-            <FullCalendar
-              ref={calendarRef}
-              plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin]}
-              initialView="dayGridMonth"
-              locale={language}
-              firstDay={1}
-              headerToolbar={{
-                left: 'prev,next today',
-                center: 'title',
-                right: 'dayGridMonth,timeGridWeek,timeGridDay',
-              }}
-              buttonText={{
-                today: t.calendar.today,
-                month: t.calendar.month,
-                week: t.calendar.week,
-                day: t.calendar.day,
-              }}
-              events={fcEvents}
-              editable={!!projectId}
-              selectable
-              dateClick={handleDateClick}
-              eventClick={handleEventClick}
-              eventDrop={handleEventDrop}
-              datesSet={handleDatesSet}
-              height="100%"
-              eventDisplay="block"
-              dayMaxEvents={3}
-            />
-          </div>
-        )}
+  const events = items.map(item => {
+    const closed = item.status === 'DONE' || item.status === 'CANCELLED'
+    const start = item.allDay ? calendarDate(item.startAt, item.timeZone) : item.startAt
+    let end = item.endAt ? item.allDay ? calendarDate(item.endAt, item.timeZone) : item.endAt : undefined
+    if (item.allDay && item.kind === 'task') end = nextDay(end ?? start)
+    return { id: item.id, title: `${item.kind === 'reminder' ? '⏰ ' : item.kind === 'task' ? '☑ ' : ''}${closed ? '✓ ' : ''}${item.title}${item.projected ? ' ↻' : ''}`, start, end, allDay: item.allDay,
+      backgroundColor: closed ? '#64748b' : colors[item.kind], borderColor: 'transparent',
+      editable: !item.projected && item.kind !== 'reminder' && !closed,
+      durationEditable: false, extendedProps: { item } }
+  })
+  return <div className="flex flex-col h-full min-h-0">
+    <Header title="Календарь" actions={<button className="btn-primary" onClick={() => setEditor({ start: new Date().toISOString() })}>+ Создать</button>} />
+    <div className="planning-calendar p-3 sm:p-5 overflow-auto flex-1 space-y-3">
+      <style>{'@media(max-width:640px){.planning-calendar .fc-header-toolbar{flex-wrap:wrap;gap:12px}.planning-calendar .fc-toolbar-title{font-size:1.15rem}.planning-calendar .fc-toolbar-chunk:last-child{width:100%}.planning-calendar .fc-toolbar-chunk:last-child .fc-button-group{width:100%}}'}</style>
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        {Object.entries(labels).map(([kind, label]) => <label key={kind} className="flex gap-1 items-center"><input type="checkbox" checked={types[kind as keyof typeof types]} onChange={e => setTypes({ ...types, [kind]: e.target.checked })} />{label}</label>)}
+        <label className="flex gap-1 items-center"><input type="checkbox" checked={includeClosed} onChange={e => setIncludeClosed(e.target.checked)} />Закрытые задачи</label>
+        {!projectId && <select aria-label="Проект" className="bg-surface-900 rounded p-2" value={projectFilter} onChange={e => setProjectFilter(e.target.value)}><option value="">Все проекты</option>{projects.data?.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select>}
+        <input aria-label="Поиск в календаре" placeholder="Поиск в календаре" value={search} onChange={e => setSearch(e.target.value)} className="bg-surface-900 border border-slate-700 rounded p-2 min-w-0" />
+        <button className="btn-ghost" onClick={() => setList(!list)}>{list ? 'Сетка' : 'Список'}</button>
+        <button className="btn-ghost" onClick={() => void agenda.refetch()}>Обновить</button>
+        <label className="text-xs flex gap-2 items-center">Перейти к дате<input aria-label="Перейти к дате" type="date" className="bg-surface-900 border border-slate-700 rounded p-2" onChange={e => { if (e.target.value) calendarRef.current?.getApi().gotoDate(e.target.value) }} /></label>
+        {'Notification' in window && Notification.permission === 'default' && <button className="btn-ghost" onClick={() => void Notification.requestPermission()}>Включить уведомления</button>}
       </div>
-
-      {/* Project-level create event modal */}
-      <Modal open={createModal.open} onClose={() => setCreateModal({ open: false })} title={t.calendar.newEventTitle}>
-        <form
-          onSubmit={(e) => { e.preventDefault(); if (form.title.trim() && form.start) createEvent.mutate() }}
-          className="space-y-3"
-        >
-          <input
-            autoFocus
-            placeholder={t.calendar.eventTitleLabel}
-            value={form.title}
-            onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
-            className="w-full bg-surface-950 border border-slate-700 rounded-md px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-primary-500"
-          />
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="text-xs text-slate-500 mb-1 block">{t.calendar.startDate}</label>
-              <input
-                type="datetime-local"
-                value={form.start}
-                onChange={(e) => setForm((f) => ({ ...f, start: e.target.value }))}
-                className="w-full bg-surface-950 border border-slate-700 rounded-md px-2 py-1.5 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-primary-500"
-              />
-            </div>
-            <div>
-              <label className="text-xs text-slate-500 mb-1 block">{t.calendar.endDate}</label>
-              <input
-                type="datetime-local"
-                value={form.end}
-                onChange={(e) => setForm((f) => ({ ...f, end: e.target.value }))}
-                className="w-full bg-surface-950 border border-slate-700 rounded-md px-2 py-1.5 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-primary-500"
-              />
-            </div>
-          </div>
-          <div className="flex items-center gap-4">
-            <label className="flex items-center gap-2 text-sm text-slate-400 cursor-pointer">
-              <input type="checkbox" checked={form.allDay} onChange={(e) => setForm((f) => ({ ...f, allDay: e.target.checked }))} className="accent-primary-500" />
-              {t.calendar.allDay}
-            </label>
-            <div className="flex items-center gap-2">
-              <label className="text-xs text-slate-500">{t.calendar.color}</label>
-              <input type="color" value={form.color} onChange={(e) => setForm((f) => ({ ...f, color: e.target.value }))} className="w-7 h-7 rounded cursor-pointer border-0 bg-transparent" />
-            </div>
-          </div>
-          <input
-            placeholder={t.calendar.location}
-            value={form.location}
-            onChange={(e) => setForm((f) => ({ ...f, location: e.target.value }))}
-            className="w-full bg-surface-950 border border-slate-700 rounded-md px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-primary-500"
-          />
-          <div className="flex justify-end gap-2 pt-1">
-            <button type="button" onClick={() => setCreateModal({ open: false })} className="btn-ghost">{t.common.cancel}</button>
-            <button type="submit" disabled={!form.title.trim() || !form.start || createEvent.isPending} className="btn-primary">
-              {createEvent.isPending ? <Loader2 size={14} className="animate-spin" /> : t.common.create}
-            </button>
-          </div>
-        </form>
-      </Modal>
-
-      {/* Event detail modal */}
-      {detailEvent && (
-        <Modal open={!!detailEvent} onClose={() => setDetailEvent(null)} title={detailEvent.title}>
-          <div className="space-y-3">
-            <div className="flex items-center gap-2 text-sm text-slate-400">
-              <CalIcon size={14} />
-              <span>
-                {format(new Date(detailEvent.startAt), 'd MMMM yyyy, HH:mm', { locale: getDateLocale(language) })}
-                {detailEvent.endAt && ` — ${format(new Date(detailEvent.endAt), 'HH:mm')}`}
-              </span>
-            </div>
-            {detailEvent.location && (
-              <div className="flex items-center gap-2 text-sm text-slate-400">
-                <MapPin size={14} />
-                <span>{detailEvent.location}</span>
-              </div>
-            )}
-            {detailEvent.description && (
-              <p className="text-sm text-slate-300">{detailEvent.description}</p>
-            )}
-            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
-              <button
-                onClick={() => { if (confirm(t.calendar.deleteConfirm)) deleteEvent.mutate(detailEvent.id) }}
-                disabled={deleteEvent.isPending}
-                className="btn-danger"
-              >
-                {deleteEvent.isPending ? <Loader2 size={14} className="animate-spin" /> : t.common.delete}
-              </button>
-              <button onClick={() => setDetailEvent(null)} className="btn-ghost">{t.common.close}</button>
-            </div>
-          </div>
-        </Modal>
-      )}
-
-      {/* Task loading overlay */}
-      {taskLoading && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30">
-          <Loader2 size={28} className="animate-spin text-primary-400" />
-        </div>
-      )}
-
-      {/* Task detail modal */}
-      {selectedTask && (
-        <TaskEditModal
-          task={selectedTask}
-          onClose={() => setSelectedTask(null)}
-          onDeleted={() => {
-            setSelectedTask(null)
-            qc.invalidateQueries({ queryKey: ['tasks-calendar'] })
-          }}
-        />
-      )}
-
-      {/* Global quick-create modal */}
-      {quickModal && (
-        <QuickCreateModal
-          date={quickModal.date}
-          allDay={quickModal.allDay}
-          workspaceId={currentWorkspaceId ?? ''}
-          onClose={() => setQuickModal(null)}
-          onCreated={() => {
-            qc.invalidateQueries({ queryKey: ['tasks-calendar'] })
-            qc.invalidateQueries({ queryKey: ['events'] })
-            setQuickModal(null)
-          }}
-        />
-      )}
+      <p className="text-xs text-slate-500">Часовой пояс: {browserTimeZone()}. Повторы ↻ открывают текущую запись серии. При переносе записи напоминания сдвигаются вместе с ней.</p>
+      {(agenda.isFetching || loadingItem) && <p role="status" className="text-sm text-slate-400">Загрузка…</p>}
+      {(error || agenda.isError) && <div role="alert" className="text-red-400">{error || 'Не удалось загрузить календарь. Повторите запрос кнопкой «Обновить».'}</div>}
+      {agenda.data?.truncated && <p role="alert" className="text-amber-400">Записей слишком много. Выберите меньший период или календарь проекта.</p>}
+      <div className={list ? 'agenda-list-calendar' : ''}>
+      {list && <style>{'.agenda-list-calendar .fc-view-harness { display: none; }'}</style>}
+      <FullCalendar initialDate={initialDate} ref={calendarRef} plugins={[dayGridPlugin, timeGridPlugin, interactionPlugin]} initialView="dayGridMonth" locale={language} firstDay={1} nowIndicator
+        headerToolbar={{ left: 'prev,next today', center: 'title', right: 'dayGridMonth,timeGridWeek,timeGridDay' }}
+        buttonText={{ today: 'Сегодня', month: 'Месяц', week: 'Неделя', day: 'День' }} height="auto"
+        events={list ? [] : events} editable eventDurationEditable={false} eventDrop={move}
+        eventAllow={(drop, dragged) => !dragged || drop.allDay === dragged.allDay}
+        datesSet={info => setRange(old => old.from === info.start.toISOString() && old.to === info.end.toISOString() ? old : { from: info.start.toISOString(), to: info.end.toISOString() })}
+        dateClick={arg => setEditor({ start: arg.date.toISOString() })}
+        eventClick={arg => void openItem(arg.event.extendedProps.item as AgendaItem)} />
+      </div>
+      {list && <div className="divide-y divide-slate-800">{items.length === 0 && !agenda.isPending && <p className="p-5 text-slate-500">В этом периоде записей нет.</p>}{items.map(item => <button key={item.id} className="w-full text-left py-3 flex gap-3 hover:bg-slate-800/30" onClick={() => void openItem(item)}>
+        <span className="text-xs w-36 shrink-0">{new Date(item.startAt).toLocaleString('ru', item.allDay ? { dateStyle: 'medium', timeZone: item.timeZone } : { dateStyle: 'medium', timeStyle: 'short' })}</span>
+        <span className="min-w-0 flex-1 break-words">{item.title}<span className="block text-xs text-slate-500">{labels[item.kind]} · {item.project.name}{item.projected ? ' · повтор' : ''}{item.status === 'DONE' ? ' · завершена' : item.status === 'CANCELLED' ? ' · отменена' : ''}</span></span>
+      </button>)}</div>}
     </div>
-  )
+    {task && <TaskEditModal key={task.id} task={task} onClose={() => { setTask(null); refresh() }} />}
+    {editor && <CalendarEntryModal key={editor.event?.id ?? editor.start} event={editor.event} start={editor.start} projectId={projectId} projects={projects.data ?? []} onClose={() => setEditor(null)} onSaved={() => { setEditor(null); refresh() }} />}
+  </div>
 }
 
-// ─── Quick Create Modal ───────────────────────────────────────────────────────
-
-const EMPTY_DOC = { type: 'doc', content: [{ type: 'paragraph' }] }
-
-function QuickCreateModal({
-  date,
-  allDay,
-  workspaceId,
-  onClose,
-  onCreated,
-}: {
-  date: string
-  allDay: boolean
-  workspaceId: string
-  onClose: () => void
-  onCreated: () => void
-}) {
-  const t = useT()
-  const [type, setType] = useState<QuickType>('task')
-  const [selectedProjectId, setSelectedProjectId] = useState('')
-  const [datetime, setDatetime] = useState(toLocalDatetime(date, allDay))
-  const [saving, setSaving] = useState(false)
-
-  // Task fields
-  const [taskTitle, setTaskTitle] = useState('')
-  const [taskPriority, setTaskPriority] = useState<'LOW' | 'MEDIUM' | 'HIGH' | 'URGENT'>('MEDIUM')
-
-  // Note fields
-  const [noteText, setNoteText] = useState('')
-
-  // Event fields
-  const [eventTitle, setEventTitle] = useState('')
-  const [eventEnd, setEventEnd] = useState('')
-  const [eventColor, setEventColor] = useState('#6366f1')
-  const [eventLocation, setEventLocation] = useState('')
-
-  const { data: projects = [] } = useQuery<Project[]>({
-    queryKey: ['projects-quick', workspaceId],
-    queryFn: () => projectApi.listByWorkspace(workspaceId),
-    enabled: !!workspaceId,
-  })
-
-  // Auto-select first project
-  const effectiveProject = selectedProjectId || projects[0]?.id || ''
-
-  const TYPES: { key: QuickType; icon: React.ReactNode; label: string }[] = [
-    { key: 'task',  icon: <CheckSquare size={14} />,  label: t.entityCreate.newTask },
-    { key: 'note',  icon: <StickyNote size={14} />,   label: t.entityCreate.newNote },
-    { key: 'event', icon: <CalendarDays size={14} />, label: t.calendar.newEvent },
-  ]
-
-  const canSubmit = effectiveProject && (
-    type === 'task'  ? taskTitle.trim().length > 0 :
-    type === 'note'  ? true :
-    /* event */        eventTitle.trim().length > 0
-  )
-
-  async function handleCreate() {
-    if (!effectiveProject) return
-    setSaving(true)
+function CalendarEntryModal({ event, start, projectId, projects, onClose, onSaved }: { event?: CalendarEvent; start: string; projectId?: string; projects: { id: string; name: string }[]; onClose: () => void; onSaved: () => void }) {
+  const workspaceId = useWorkspaceStore(s => s.currentWorkspaceId)
+  const [kind, setKind] = useState('event')
+  const [project, setProject] = useState(event?.projectId ?? projectId ?? projects[0]?.id ?? '')
+  const [title, setTitle] = useState(event?.title ?? '')
+  const [description, setDescription] = useState(event?.description ?? '')
+  const [location, setLocation] = useState(event?.location ?? '')
+  const [from, setFrom] = useState(localDateTime(event?.startAt ?? start))
+  const [to, setTo] = useState(localDateTime(event?.endAt))
+  const [allDay, setAllDay] = useState(event?.allDay ?? false)
+  const [rule, setRule] = useState(event?.isRecurring ? event.recurrenceRule ?? '' : '')
+  const [reminders, setReminders] = useState(event?.reminderAt ?? [])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const input = 'w-full bg-surface-950 border border-slate-700 rounded p-2 text-sm'
+  async function save() {
+    setBusy(true); setError('')
     try {
-      if (type === 'task') {
-        await taskApi.create({
-          projectId: effectiveProject,
-          title: taskTitle.trim(),
-          priority: taskPriority,
-          dueDate: new Date(datetime).toISOString(),
-        })
-      } else if (type === 'note') {
-        await noteApi.create({
-          workspaceId,
-          projectId: effectiveProject,
-          content: noteText.trim()
-            ? { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: noteText.trim() }] }] }
-            : EMPTY_DOC,
-          pinned: false,
-        })
-      } else {
-        await calendarApi.create({
-          projectId: effectiveProject,
-          title: eventTitle.trim(),
-          startAt: new Date(datetime).toISOString(),
-          endAt: eventEnd ? new Date(eventEnd).toISOString() : undefined,
-          allDay,
-          color: eventColor,
-          location: eventLocation || undefined,
-        })
+      const startAt = savedDate(from, event?.startAt)!
+      const endAt = savedDate(to, event?.endAt)
+      if (kind === 'note') await noteApi.create({ workspaceId: workspaceId!, projectId: project, content: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: title }] }] } })
+      else if (kind === 'task' && !event) await taskApi.create({ projectId: project, title, startDate: endAt ? startAt : null, dueDate: endAt ?? startAt, isRecurring: !!rule, recurrenceRule: rule || null, reminderAt: reminders, timeZone: browserTimeZone() })
+      else {
+        const data = { title, description, location, startAt, endAt, allDay, isRecurring: !!rule, recurrenceRule: rule || null, timeZone: event?.timeZone ?? browserTimeZone(), reminderAt: event && JSON.stringify(event.reminderAt) === JSON.stringify(reminders) ? undefined : reminders }
+        if (event) await calendarApi.update(event.id, data)
+        else await calendarApi.create({ ...data, endAt: endAt ?? undefined, projectId: project })
       }
-      onCreated()
-    } finally {
-      setSaving(false)
-    }
+      onSaved()
+    } catch (e) { setError(errorText(e)) } finally { setBusy(false) }
   }
-
-
-  return (
-    <Modal open onClose={onClose} title={
-      <span className="flex items-center gap-2 text-sm">
-        {TYPES.find((tp) => tp.key === type)?.icon}
-        {TYPES.find((tp) => tp.key === type)?.label}
-      </span>
-    }>
-      <div className="space-y-3">
-        {/* Type selector */}
-        <div className="flex gap-1 p-1 rounded-lg bg-slate-800/60">
-          {TYPES.map(({ key, icon, label }) => (
-            <button
-              key={key}
-              onClick={() => setType(key)}
-              className={cn(
-                'flex-1 flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-medium transition-colors',
-                type === key ? 'bg-primary-600 text-white' : 'text-slate-400 hover:text-slate-200',
-              )}
-            >
-              {icon} {label}
-            </button>
-          ))}
-        </div>
-
-        {/* Project selector */}
-        <div className="relative">
-          <div className="flex items-center gap-2 w-full bg-surface-950 border border-slate-700 rounded-md px-3 py-2">
-            <span className="flex-shrink-0">
-              <FolderKanban size={14} className="text-slate-400" />
-            </span>
-            <select
-              value={effectiveProject}
-              onChange={(e) => setSelectedProjectId(e.target.value)}
-              className="flex-1 bg-transparent text-sm text-slate-200 focus:outline-none appearance-none cursor-pointer"
-            >
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>{p.name}</option>
-              ))}
-            </select>
-            <ChevronDown size={13} className="text-slate-500 flex-shrink-0 pointer-events-none" />
-          </div>
-        </div>
-
-        {/* Date/time */}
-        <div>
-          <label className="text-xs text-slate-500 mb-1 block">
-            {type === 'task' ? t.calendar.startDate : t.calendar.startDate}
-          </label>
-          <input
-            type="datetime-local"
-            value={datetime}
-            onChange={(e) => setDatetime(e.target.value)}
-            className="w-full bg-surface-950 border border-slate-700 rounded-md px-3 py-2 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-primary-500"
-          />
-        </div>
-
-        {/* Task fields */}
-        {type === 'task' && (
-          <>
-            <input
-              autoFocus
-              placeholder={t.entityCreate.taskNamePlaceholder}
-              value={taskTitle}
-              onChange={(e) => setTaskTitle(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && canSubmit && handleCreate()}
-              className="w-full bg-surface-950 border border-slate-700 rounded-md px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-primary-500"
-            />
-            <div className="flex gap-2">
-              {(['LOW', 'MEDIUM', 'HIGH', 'URGENT'] as const).map((p) => (
-                <button
-                  key={p}
-                  onClick={() => setTaskPriority(p)}
-                  className={cn(
-                    'flex-1 py-1 rounded-md text-xs font-medium transition-colors',
-                    taskPriority === p ? 'bg-primary-600 text-white' : 'bg-slate-800 text-slate-400 hover:bg-slate-700',
-                  )}
-                >
-                  {t.entityCreate.priorities[p]}
-                </button>
-              ))}
-            </div>
-          </>
-        )}
-
-        {/* Note fields */}
-        {type === 'note' && (
-          <textarea
-            autoFocus
-            placeholder={t.entityCreate.noteTextPlaceholder}
-            value={noteText}
-            onChange={(e) => setNoteText(e.target.value)}
-            rows={4}
-            className="w-full bg-surface-950 border border-slate-700 rounded-md px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-primary-500 resize-none"
-          />
-        )}
-
-        {/* Event fields */}
-        {type === 'event' && (
-          <>
-            <input
-              autoFocus
-              placeholder={t.calendar.eventTitleLabel}
-              value={eventTitle}
-              onChange={(e) => setEventTitle(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && canSubmit && handleCreate()}
-              className="w-full bg-surface-950 border border-slate-700 rounded-md px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-primary-500"
-            />
-            <div>
-              <label className="text-xs text-slate-500 mb-1 block">{t.calendar.endDate}</label>
-              <input
-                type="datetime-local"
-                value={eventEnd}
-                onChange={(e) => setEventEnd(e.target.value)}
-                className="w-full bg-surface-950 border border-slate-700 rounded-md px-3 py-2 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-primary-500"
-              />
-            </div>
-            <div className="flex items-center gap-3">
-              <input
-                placeholder={t.calendar.location}
-                value={eventLocation}
-                onChange={(e) => setEventLocation(e.target.value)}
-                className="flex-1 bg-surface-950 border border-slate-700 rounded-md px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-primary-500"
-              />
-              <div className="flex items-center gap-2">
-                <label className="text-xs text-slate-500">{t.calendar.color}</label>
-                <input
-                  type="color"
-                  value={eventColor}
-                  onChange={(e) => setEventColor(e.target.value)}
-                  className="w-7 h-7 rounded cursor-pointer border-0 bg-transparent"
-                />
-              </div>
-            </div>
-          </>
-        )}
-
-        <div className="flex justify-end gap-2 pt-1">
-          <button onClick={onClose} className="btn-ghost">{t.common.cancel}</button>
-          <button onClick={handleCreate} disabled={!canSubmit || saving} className="btn-primary">
-            {saving ? <Loader2 size={14} className="animate-spin" /> : t.common.create}
-          </button>
-        </div>
+  return <Modal open onClose={onClose} title={event ? 'Редактировать событие' : 'Новая запись'}>
+    <form className="space-y-3" onSubmit={e => { e.preventDefault(); void save() }}>
+      {!event && <><select aria-label="Тип записи" className={input} value={kind} onChange={e => setKind(e.target.value)}><option value="event">Событие</option><option value="task">Задача</option><option value="note">Заметка</option></select>
+        <select aria-label="Проект записи" className={input} required value={project} onChange={e => setProject(e.target.value)}><option value="" disabled>Выберите проект</option>{projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></>}
+      <input aria-label="Название" placeholder="Название" className={input} required maxLength={500} value={title} onChange={e => setTitle(e.target.value)} />
+      {kind !== 'note' && <><label className="block text-xs">{kind === 'task' ? 'Начало / срок' : 'Начало'}<input className={input} required type={allDay && kind === 'event' ? 'date' : 'datetime-local'} value={allDay && kind === 'event' ? from.slice(0, 10) : from} onChange={e => setFrom(e.target.value.length === 10 ? `${e.target.value}T00:00` : e.target.value)} /></label>
+      <label className="block text-xs">{kind === 'task' ? 'Конечный срок (необязательно)' : 'Окончание (необязательно)'}<input className={input} type={allDay && kind === 'event' ? 'date' : 'datetime-local'} min={allDay && kind === 'event' ? from.slice(0, 10) : from} value={allDay && kind === 'event' ? to.slice(0, 10) : to} onChange={e => setTo(e.target.value.length === 10 ? `${e.target.value}T00:00` : e.target.value)} /></label></>}
+      {kind === 'event' && <><label className="flex gap-2 text-sm"><input type="checkbox" checked={allDay} onChange={e => { setAllDay(e.target.checked); if (e.target.checked) { setFrom(`${from.slice(0, 10)}T00:00`); if (to) setTo(`${to.slice(0, 10)}T00:00`) } }} />Весь день (окончание — начало следующего дня)</label>
+        <input aria-label="Место" placeholder="Место" className={input} value={location} onChange={e => setLocation(e.target.value)} />
+        <textarea aria-label="Описание" placeholder="Описание" className={input} value={description} onChange={e => setDescription(e.target.value)} /></>}
+      {kind !== 'note' && <label className="block text-xs">Повтор<select aria-label="Повтор" className={input} value={rule} onChange={e => setRule(e.target.value)}>{recurrenceOptions.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>}
+      {event?.isRecurring && <p className="text-xs text-amber-400">Изменения относятся к текущей записи и будущим повторам. Прошедшие записи сохраняются.</p>}
+      {kind !== 'note' && <ReminderFields value={reminders} onChange={setReminders} />}
+      {error && <p role="alert" className="text-red-400 text-sm">{error}</p>}
+      <div className="flex gap-2 justify-end">
+        {event && <button type="button" disabled={busy} className="btn-danger mr-auto" onClick={async () => { if (!confirm(event.isRecurring ? 'Удалить событие и его будущие повторы?' : 'Удалить событие?')) return; setBusy(true); try { await calendarApi.delete(event.id); onSaved() } catch (e) { setError(errorText(e)) } finally { setBusy(false) } }}>Удалить</button>}
+        <button type="button" className="btn-ghost" onClick={onClose}>Отмена</button><button disabled={busy || !project || !title.trim()} className="btn-primary">{busy ? 'Сохранение…' : 'Сохранить'}</button>
       </div>
-    </Modal>
-  )
+    </form>
+  </Modal>
 }

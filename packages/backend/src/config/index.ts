@@ -12,6 +12,14 @@ const envSchema = z.object({
   EXECUTOR_TOKEN: z.string().default(''),
   PORT: z.coerce.number().default(3010),
   HOST: z.string().default('0.0.0.0'),
+  // Opt-in first stage: managed Code calls only. No subscription prices are changed.
+  CODE_BUDGET_ENABLED: z.enum(['true', 'false']).default('false').transform(v => v === 'true'),
+  CODE_SUBSCRIPTION_ENABLED: z.enum(['true', 'false']).default('false').transform(v => v === 'true'),
+  CODE_BUDGET_TASK_USD: z.coerce.number().finite().positive().max(2000).default(1),
+  CODE_BUDGET_WINDOW_USD: z.coerce.number().finite().positive().max(2000).default(2),
+  CODE_BUDGET_WEEK_USD: z.coerce.number().finite().positive().max(2000).default(10),
+  CODE_BUDGET_WINDOW_SECONDS: z.coerce.number().int().min(60).max(604800).default(18000),
+  CODE_BUDGET_MAX_OUTPUT: z.coerce.number().int().min(1).max(32768).default(4096),
 
   DATABASE_URL: z.string().url(),
   REDIS_URL: z.string().url().default('redis://localhost:6379'),
@@ -71,6 +79,10 @@ const envSchema = z.object({
   PRICE_STORAGE_PACK_USD: z.coerce.number().default(0.6),
   STORAGE_PACK_MB: z.coerce.number().default(200),
   SEARXNG_URL: z.string().url().optional(),
+  // Isolated SinoutX Search, enabled explicitly after the container is ready.
+  SEARCH_SERVICE_ENABLED: z.enum(['true', 'false']).default('false').transform(v => v === 'true'),
+  SEARCH_SERVICE_URL: z.string().url().default('http://search-service:8092'),
+  SEARCH_SERVICE_TOKEN: z.string().default(''),
   // ─── Внешний поисковый API (необязательный, но надёжный) ──────────────────
   // Свой SearXNG ходит в Google и Brave с адреса сервера, а дата-центровые
   // адреса они режут молча: он отвечает 200 с пустым списком. Прямая выдача

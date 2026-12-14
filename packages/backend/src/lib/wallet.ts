@@ -26,7 +26,7 @@ export interface SpendCheck {
   ok: boolean
   /** `unfunded` never had money; `empty` spent it. The same wall, but the first
    *  needs an explanation and the second needs a reminder. */
-  reason?: 'unfunded' | 'empty' | 'monthly_cap'
+  reason?: 'unfunded' | 'empty' | 'monthly_cap' | 'reserved'
   balanceMicroUsd: MicroUsd
   spentThisMonthMicroUsd: MicroUsd
 }
@@ -57,10 +57,12 @@ export async function canSpend(prisma: PrismaClient, userId: string | undefined)
   const balance = user?.balanceMicroUsd ?? 0
   const spent = await spentThisMonth(prisma, userId)
   const cap = user?.monthlyCapMicroUsd ?? monthlyCapMicroUsd()
+  const held = config.CODE_BUDGET_ENABLED ? (await prisma.codeBudgetReservation.aggregate({ where: { userId, funding: 'wallet', state: { in: ['reserved', 'in_flight', 'uncertain'] } }, _sum: { amountMicroUsd: true } }))._sum.amountMicroUsd ?? 0 : 0
 
-  if (spent >= cap) {
+  if (spent + held >= cap) {
     return { ok: false, reason: 'monthly_cap', balanceMicroUsd: balance, spentThisMonthMicroUsd: spent }
   }
+  if (balance > 0 && balance <= held) return { ok: false, reason: 'reserved', balanceMicroUsd: balance, spentThisMonthMicroUsd: spent }
   if (balance <= 0) {
     // Never funded vs spent it all: the wall is the same, the sentence is not.
     const everPaid = await prisma.walletTransaction.count({
@@ -85,6 +87,16 @@ export async function canSpend(prisma: PrismaClient, userId: string | undefined)
 export async function debit(prisma: PrismaClient, userId: string, amount: MicroUsd): Promise<MicroUsd | null> {
   if (amount <= 0) return null
   try {
+    if (config.CODE_BUDGET_ENABLED) {
+      // Legacy callers may not consume money already promised to Code jobs.
+      return prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM users WHERE id = ${userId} FOR UPDATE`
+        const u = await tx.user.findUnique({ where: { id: userId }, select: { balanceMicroUsd: true } })
+        const held = (await tx.codeBudgetReservation.aggregate({ where: { userId, funding: 'wallet', state: { in: ['reserved', 'in_flight', 'uncertain'] } }, _sum: { amountMicroUsd: true } }))._sum.amountMicroUsd ?? 0
+        if (!u || u.balanceMicroUsd - held < amount) return null
+        return (await tx.user.update({ where: { id: userId }, data: { balanceMicroUsd: { decrement: amount } }, select: { balanceMicroUsd: true } })).balanceMicroUsd
+      })
+    }
     const u = await prisma.user.update({
       where: { id: userId },
       data: { balanceMicroUsd: { decrement: amount } },
@@ -249,6 +261,7 @@ export { usd } from './pricing.js'
 
 /** The message the agent sends instead of an answer when the wallet says no. */
 export function refusalText(check: SpendCheck, lang: 'ru' | 'en' | 'be'): string {
+  if (check.reason === 'reserved') return { ru: 'Средства зарезервированы другими запросами. Дождитесь завершения или сверки расхода.', en: 'Funds are reserved by other requests. Wait for completion or reconciliation.', be: 'Сродкі зарэзерваваны іншымі запытамі. Дачакайцеся завяршэння або зверкі.' }[lang]
   if (check.reason === 'monthly_cap') {
     const cap = usd(monthlyCapMicroUsd())
     return {

@@ -1,5 +1,7 @@
 import { FastifyInstance } from 'fastify'
-import { PrismaClient } from '@prisma/client'
+import { projectContext } from '../../lib/projectMemory.js'
+import { fromWall, validTimeZone, wallDate } from '../../lib/planning.js'
+import { Prisma, PrismaClient } from '@prisma/client'
 import { ProjectService } from './project.service.js'
 import {
   createProjectSchema,
@@ -75,11 +77,25 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
     async (req, reply) => {
       const { workspaceId } = z.object({ workspaceId: z.string().cuid() }).parse(req.params)
       if (await denyIfNotMember(prisma, workspaceId, req.authUser!.id, reply, { allowViewer: true })) return
-      const now = new Date()
-      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate())
-      const todayEnd   = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+      const { timeZone } = z.object({ timeZone: z.string().max(80).refine(validTimeZone).default('UTC') }).parse(req.query)
+      const day = wallDate(new Date(), timeZone)
+      day.setUTCHours(0, 0, 0, 0)
+      const todayStart = fromWall(day, timeZone)
+      day.setUTCDate(day.getUTCDate() + 1)
+      const todayEnd = fromWall(day, timeZone)
+      const active = { workspaceId, status: 'ACTIVE' as const }
+      const overdue = {
+        project: active, dueDate: { lt: todayStart },
+        status: { notIn: ['DONE', 'CANCELLED'] }, isDeleted: false,
+      } satisfies Prisma.TaskWhereInput
 
-      const [projectStats, overdueTasks, todayTasks] = await Promise.all([
+      const today = { ...overdue, dueDate: { gte: todayStart, lt: todayEnd } }
+      // Conversation history and the memory editor are unavailable to viewers.
+      const member = await prisma.workspaceMember.findUnique({
+        where: { workspaceId_userId: { workspaceId, userId: req.authUser!.id } }, select: { role: true },
+      })
+      const showAI = member && member.role !== 'VIEWER'
+      const [projectStats, overdueTasks, todayTasks, overdueCount, todayCount, pages, messages] = await Promise.all([
         // Статистика задач по проектам (total + done)
         prisma.project.findMany({
           where: { workspaceId },
@@ -93,44 +109,58 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
             },
           },
         }).then(async (projects) => {
-          const doneCounts = await Promise.all(
-            projects.map((p) =>
-              prisma.task.count({ where: { projectId: p.id, status: 'DONE', isDeleted: false } }),
-            ),
-          )
-          return projects.map((p, i) => ({
+          const completed = await prisma.task.groupBy({
+            by: ['projectId'], where: { project: { workspaceId }, status: 'DONE', isDeleted: false }, _count: true,
+          })
+          const doneCounts = new Map(completed.map(row => [row.projectId, row._count]))
+          return projects.map(p => ({
             id: p.id,
             totalTasks: p._count.tasks,
-            doneTasks: doneCounts[i],
+            doneTasks: doneCounts.get(p.id) ?? 0,
           }))
         }),
         // Просроченные задачи
         prisma.task.findMany({
-          where: {
-            project: { workspaceId },
-            dueDate: { lt: todayStart },
-            status: { notIn: ['DONE', 'CANCELLED'] },
-            isDeleted: false,
-          },
+          where: overdue,
           orderBy: { dueDate: 'asc' },
           take: 10,
           select: { id: true, title: true, dueDate: true, priority: true, status: true, projectId: true },
         }),
         // Задачи на сегодня
         prisma.task.findMany({
-          where: {
-            project: { workspaceId },
-            dueDate: { gte: todayStart, lt: todayEnd },
-            status: { notIn: ['DONE', 'CANCELLED'] },
-            isDeleted: false,
-          },
+          where: today,
           orderBy: { priority: 'desc' },
           take: 10,
           select: { id: true, title: true, dueDate: true, priority: true, status: true, projectId: true },
         }),
+        prisma.task.count({ where: overdue }),
+        prisma.task.count({ where: today }),
+        // Read existing memory only. Opening the memory editor can create a page.
+        !showAI ? [] : prisma.page.findMany({
+          where: { project: { ...active, isModule: false, isSystem: false }, isDeleted: false, isMemory: true },
+          orderBy: { updatedAt: 'desc' }, take: 8,
+          select: { projectId: true, updatedAt: true, content: true, project: { select: { name: true } } },
+        }),
+        !showAI ? [] : prisma.aiMessage.findMany({
+          where: { conversation: { workspaceId }, role: 'assistant', toolCalls: { not: Prisma.AnyNull } },
+          orderBy: { createdAt: 'desc' }, take: 5,
+          select: { createdAt: true, toolCalls: true },
+        }),
       ])
 
-      return reply.send({ projectStats, overdueTasks, todayTasks })
+      const memories = pages.flatMap(({ content, project, ...page }) => {
+        const text = projectContext(content, '', 1200).trim()
+        return text ? [{ ...page, name: project.name, excerpt: text.length > 260 ? '…' + text.slice(-260) : text }] : []
+      })
+      // Never expose chat text, tool parameters or results in the feed.
+      const agentActions = messages.flatMap(({ createdAt, toolCalls }) =>
+        Array.isArray(toolCalls) ? toolCalls.slice(-5).reverse().flatMap(call =>
+          call && typeof call === 'object' && !Array.isArray(call) &&
+          typeof call.name === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(call.name) &&
+          (call.status === 'done' || call.status === 'error')
+            ? [{ createdAt, name: call.name, status: call.status }] : []) : []
+      ).slice(0, 5)
+      return reply.send({ projectStats, overdueTasks, todayTasks, overdueCount, todayCount, memories, agentActions })
     },
   )
 

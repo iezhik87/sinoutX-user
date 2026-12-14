@@ -12,6 +12,8 @@ import { webSearch, getAISettings } from '../ai/ai.service.js'
 const bodySchema = z.object({
   query: z.string().trim().min(1).max(500),
   limit: z.number().int().min(1).max(20).default(8),
+  readPages: z.number().int().min(0).max(3).default(0),
+  queries: z.array(z.string().trim().min(1).max(500)).max(3).optional(),
 })
 
 const fail = (reply: FastifyReply, status: number, message: string) => reply.status(status).send({ error: { message } })
@@ -45,20 +47,26 @@ export async function webSearchRoutes(app: FastifyInstance, prisma: PrismaClient
 
     const parsed = bodySchema.safeParse(req.body)
     if (!parsed.success) return fail(reply, 400, `Неверный запрос: ${parsed.error.issues[0]?.path.join('.')} ${parsed.error.issues[0]?.message}`)
-    const { query, limit } = parsed.data
+    const { query, limit, readPages, queries } = parsed.data
 
     // The region the owner set for the assistant's search applies here too.
     const ws = await workspaceOf(prisma, req)
     const settings = ws ? await getAISettings(ws, prisma).catch(() => null) : null
 
-    const out = await webSearch(query, limit, { searchRegion: settings?.searchRegion, userId: req.authUser!.id, workspaceId: ws ?? undefined }, prisma)
+    const out = await webSearch(query, limit, { searchRegion: settings?.searchRegion, userId: req.authUser!.id, workspaceId: ws ?? undefined, readPages, queries, searchCaller: 'code', searchApiKeyId: req.authApiKeyId }, prisma)
     if (out.error || out.searchUnavailable) {
       return fail(reply, 503, out.error ?? 'Поиск на сервере сейчас недоступен: ни один поисковый движок не ответил.')
     }
     const results = (out.results ?? [])
       .filter((r) => r.url || r.snippet)
       .slice(0, limit)
-      .map((r) => ({ title: String(r.title ?? ''), url: String(r.url ?? ''), snippet: String(r.snippet ?? '') }))
-    return reply.send({ results })
+      .map((r) => ({ title: String(r.title ?? ''), url: String(r.url ?? ''), snippet: String(r.snippet ?? ''),
+        ...(r.content ? { content: r.content, fetchedAt: r.fetchedAt, truncated: r.truncated, resolvedUrl: r.resolvedUrl, format: r.format, excerptStart: r.excerptStart, pagesRead: r.pagesRead, pagesTotal: r.pagesTotal } : {}),
+        ...(r.readStatus ? { readStatus: r.readStatus } : {}),
+        ...(r.provider ? { provider: r.provider } : {}),
+        ...(r.sourceType ? { sourceType: r.sourceType } : {}),
+        ...(r.publishedAt ? { publishedAt: r.publishedAt } : {}),
+      }))
+    return reply.send({ results, ...(out.source === 'sinoutx-search' ? { search: { status: out.status, degraded: out.degraded, cached: out.cached, requestId: out.requestId, queries: out.queries, coverage: out.coverage, reads: out.reads, attempts: out.attempts } } : {}) })
   })
 }

@@ -1,3 +1,6 @@
+import { taskMenu, taskDate, type Section } from './telegram-task-menu.js'
+import { validTimeZone } from '../../lib/planning.js'
+import { TaskService } from '../task/task.service.js'
 import type { FastifyInstance } from 'fastify'
 import type { PrismaClient } from '@prisma/client'
 import { z } from 'zod'
@@ -477,6 +480,7 @@ export async function runChannelAgent(
     workspaceId,
     userId,
     projectId: defaultProjectId,
+    automatedRun: !persist,
     projectName,
     userLanguage,
     // The default project is the agent's home: unspecified items land here, but
@@ -1087,15 +1091,39 @@ export async function integrationRoutes(app: FastifyInstance, prisma: PrismaClie
       const cbMsg = cb.message as Record<string, unknown> | undefined
       const cbChat = (cbMsg?.chat as Record<string, unknown> | undefined)?.id as number | undefined
       const cbMsgId = cbMsg?.message_id as number | undefined
+      const list = /^tl:(now|next|later):(\d{1,8})(?::([a-zA-Z0-9_-]{1,36}))?$/.exec(data)
+      if (list && tgBotToken) {
+        if (!cbChat || !cbMsgId || String(cfg.chatId) !== String(cbChat)) {
+          await tgApi(tgBotToken, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Список недоступен в этом чате' })
+          return reply.send({ ok: true })
+        }
+        const tz = (await getAISettings(workspaceId, prisma)).timezone
+        let notice: string | undefined
+        if (list[3]) {
+          try {
+            const { task, nextDue } = await new TaskService(prisma).completeOpen(list[3], workspaceId)
+            notice = '✅ Закрыто: ' + task.title.slice(0, 130)
+            if (nextDue) notice += '. Следующий срок: ' + taskDate(nextDue, tz && validTimeZone(tz) ? tz : 'UTC')
+          } catch (err) {
+            if ((err as { statusCode?: number }).statusCode !== 409) throw err
+            notice = 'Задача уже закрыта или недоступна.'
+          }
+        }
+        await tgApi(tgBotToken, 'answerCallbackQuery', { callback_query_id: cb.id, text: notice?.slice(0, 180) })
+        const menu = await taskMenu(prisma, workspaceId, list[1] as Section, Number(list[2]), tz, notice)
+        const edited = await tgApi(tgBotToken, 'editMessageText', { chat_id: cbChat, message_id: cbMsgId, ...menu })
+        if (!edited?.ok && notice) await tgApi(tgBotToken, 'sendMessage', { chat_id: cbChat, ...menu })
+        return reply.send({ ok: true })
+      }
       const m = data.match(/^t:([dsx]):(.+)$/)
       let toast = 'OK'
       if (m) {
         const [, act, tid] = m
-        const task = await prisma.task.findFirst({ where: { id: tid, project: { workspaceId } }, select: { id: true, dueDate: true } })
+        const task = await prisma.task.findFirst({ where: { id: tid, isDeleted: false, project: { workspaceId } }, select: { id: true, dueDate: true } })
         if (!task) toast = 'Задача не найдена'
-        else if (act === 'd') { await prisma.task.update({ where: { id: tid }, data: { status: 'DONE' } }); toast = '✅ Закрыто' }
-        else if (act === 'x') { await prisma.task.update({ where: { id: tid }, data: { isDeleted: true } }); toast = '🗑 Удалено' }
-        else if (act === 's') { const base = task.dueDate ?? new Date(); await prisma.task.update({ where: { id: tid }, data: { dueDate: new Date(base.getTime() + 86_400_000) } }); toast = '🕑 Срок +1 день' }
+        else if (act === 'd') { await new TaskService(prisma).update(tid, { status: 'DONE' }); toast = '✅ Закрыто' }
+        else if (act === 'x') { await new TaskService(prisma).delete(tid); toast = '🗑 Удалено' }
+        else if (act === 's') { const base = task.dueDate ?? new Date(); await new TaskService(prisma).update(tid, task.dueDate ? { moveDays: 1 } : { dueDate: new Date(base.getTime() + 86_400_000).toISOString() }); toast = '🕑 Срок +1 день' }
         // Remove the buttons so the action isn't repeated.
         if (tgBotToken && cbChat !== undefined && cbMsgId !== undefined) {
           void tgApi(tgBotToken, 'editMessageReplyMarkup', { chat_id: cbChat, message_id: cbMsgId, reply_markup: { inline_keyboard: [] } }).catch(() => {})
@@ -1108,7 +1136,7 @@ export async function integrationRoutes(app: FastifyInstance, prisma: PrismaClie
     // Auto-capture the chat id from the first message so outbound reminders
     // (cron) can reach the user without them hunting for their chat id.
     const chatId = ((update.message as Record<string, unknown> | undefined)?.chat as Record<string, unknown> | undefined)?.id
-    if (chatId !== undefined && cfg.chatId !== chatId) {
+    if (chatId !== undefined && !cfg.chatId) {
       cfg.chatId = chatId
       // Пишем МИМО сервиса, поэтому шифруем сами: cfg здесь расшифрован, и
       // прямая запись вернула бы токен в базу открытым текстом.
@@ -1124,6 +1152,14 @@ export async function integrationRoutes(app: FastifyInstance, prisma: PrismaClie
     const projectId = await ensureAgentProject(prisma, workspaceId, integration.id, cfg)
     const text = (message?.text as string | undefined)?.trim()
     const msgChatId = (message?.chat as Record<string, unknown> | undefined)?.id as number | undefined
+    if (text && /^(?:\/tasks(?:@\w+)?|(?:📋\s*)?Мои задачи)$/iu.test(text) && botToken && msgChatId) {
+      if (String(msgChatId) === String(cfg.chatId)) {
+        const tz = (await getAISettings(workspaceId, prisma)).timezone
+        const sent = await tgApi(botToken, 'sendMessage', { chat_id: msgChatId, ...await taskMenu(prisma, workspaceId, 'now', 0, tz) })
+        if (!sent?.ok) return reply.status(502).send({ error: 'Task list delivery failed' })
+      }
+      return reply.send({ ok: true })
+    }
     // Reply in the Telegram user's language (be/en, else default ru).
     const langCode = (message?.from as Record<string, unknown> | undefined)?.language_code as string | undefined
     const userLanguage: 'ru' | 'en' | 'be' = langCode?.startsWith('be') ? 'be' : langCode?.startsWith('en') ? 'en' : 'ru'
@@ -1286,12 +1322,12 @@ export async function integrationRoutes(app: FastifyInstance, prisma: PrismaClie
       const btn = text?.match(/^t:([dsx]):(.+)$/)
       if (btn) {
         const [, act, tid] = btn
-        const task = await prisma.task.findFirst({ where: { id: tid, project: { workspaceId } }, select: { id: true, dueDate: true } })
+        const task = await prisma.task.findFirst({ where: { id: tid, isDeleted: false, project: { workspaceId } }, select: { id: true, dueDate: true } })
         let toast = 'OK'
         if (!task) toast = 'Задача не найдена'
-        else if (act === 'd') { await prisma.task.update({ where: { id: tid }, data: { status: 'DONE' } }); toast = '✅ Закрыто' }
-        else if (act === 'x') { await prisma.task.update({ where: { id: tid }, data: { isDeleted: true } }); toast = '🗑 Удалено' }
-        else if (act === 's') { const base = task.dueDate ?? new Date(); await prisma.task.update({ where: { id: tid }, data: { dueDate: new Date(base.getTime() + 86_400_000) } }); toast = '🕑 Срок +1 день' }
+        else if (act === 'd') { await new TaskService(prisma).update(tid, { status: 'DONE' }); toast = '✅ Закрыто' }
+        else if (act === 'x') { await new TaskService(prisma).delete(tid); toast = '🗑 Удалено' }
+        else if (act === 's') { const base = task.dueDate ?? new Date(); await new TaskService(prisma).update(tid, task.dueDate ? { moveDays: 1 } : { dueDate: new Date(base.getTime() + 86_400_000).toISOString() }); toast = '🕑 Срок +1 день' }
         // No keyboard removal in Viber — the next message simply carries none.
         void adapter.send(toast).catch(() => {})
         return reply.send({ status: 0 })

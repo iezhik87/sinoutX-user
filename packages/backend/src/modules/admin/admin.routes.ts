@@ -22,9 +22,11 @@ import { usagePeriod, monthlyUsageSql, type MonthlyUsage } from '../../lib/admin
 import { LiveBenchClient, attachModelBenchmark } from '../../lib/modelBenchmarks.js'
 import { adjust } from '../../lib/wallet.js'
 import { setBillingMode, isBillingEnabled } from '../../lib/billingMode.js'
-import { managedForAdmin, saveManaged, MANAGED_SLOTS, getManagedAi, getManagedCode, getManagedRouter } from '../../lib/managed.js'
+import { managedForAdmin, saveManaged, MANAGED_SLOTS, WORKER_SLOTS, WORKER_ROLES, getManagedWorker, getManagedAi, getManagedCode, getManagedRouter } from '../../lib/managed.js'
 import { checkPriceCap } from '../../lib/openRouterPolicy.js'
+import { releaseCodeBudget, settleCodeBudget } from '../../lib/taskBudget.js'
 import { listCatalogModels, IMAGE_TOKENS_PER_PICTURE } from '../../lib/modelCatalog.js'
+import { searchHistoryRoutes } from './search-history.routes.js'
 
 const liveBench = new LiveBenchClient({
   read: () => redis.get('models:livebench:v2'),
@@ -39,8 +41,38 @@ async function requireOwnerOrAdmin(req: Parameters<ReturnType<typeof createAuthM
 }
 
 export async function adminRoutes(app: FastifyInstance, prisma: PrismaClient) {
+  await searchHistoryRoutes(app, prisma)
   const authenticate = createAuthMiddleware(prisma)
-
+  app.patch('/admin/code-billing/users/:userId', { preHandler: [authenticate, requireOwnerOrAdmin] }, async (req, reply) => {
+    const { userId } = z.object({ userId: z.union([z.string().uuid(), z.string().cuid()]) }).parse(req.params)
+    const { activeUntil } = z.object({ activeUntil: z.string().datetime({ offset: true }).nullable() }).strict().parse(req.body)
+    const result = await prisma.user.updateMany({
+      where: { id: userId }, data: { codeSubscriptionUntil: activeUntil ? new Date(activeUntil) : null },
+    })
+    if (!result.count) return reply.status(404).send({ error: 'User not found' })
+    await writeAuditLog(prisma, { action: 'admin.code_subscription_access', userId: req.authUser!.id,
+      resourceType: 'user', resourceId: userId, ip: req.ip })
+    return reply.send({ activeUntil })
+  })
+  app.get('/admin/code-budget/reservations', { preHandler: [authenticate, requireOwnerOrAdmin] }, async (_req, reply) => {
+    const rows = await prisma.codeBudgetReservation.findMany({ where: { state: { in: ['reserved', 'in_flight', 'uncertain', 'overrun'] } }, orderBy: { createdAt: 'asc' }, take: 200 })
+    return reply.send({ reservations: rows })
+  })
+  app.post('/admin/code-budget/reservations/:id/reconcile', { preHandler: [authenticate, requireOwnerOrAdmin] }, async (req, reply) => {
+    const { id } = z.object({ id: z.string().uuid() }).parse(req.params)
+    const input = z.discriminatedUnion('action', [
+      z.object({ action: z.literal('release'), confirmedNoCharge: z.literal(true) }),
+      z.object({ action: z.literal('acknowledge_overrun'), confirmed: z.literal(true) }),
+      z.object({ action: z.literal('settle'), costUsd: z.number().finite().min(0).max(1000), inputTokens: z.number().int().min(0), cachedInputTokens: z.number().int().min(0), outputTokens: z.number().int().min(0) }),
+    ]).parse(req.body)
+    const row = await prisma.codeBudgetReservation.findUnique({ where: { id } })
+    if (!row) return reply.status(404).send({ error: 'Reservation not found' })
+    await writeAuditLog(prisma, { action: 'admin.code_budget_reconcile', userId: req.authUser!.id, userEmail: req.authUser!.email, resourceType: 'budget_reservation', resourceId: id, ip: req.ip })
+    if (input.action === 'acknowledge_overrun') await prisma.codeBudgetReservation.updateMany({ where: { id, state: 'overrun' }, data: { state: 'settled' } })
+    else if (input.action === 'release') await releaseCodeBudget(prisma, row)
+    else await settleCodeBudget(prisma, id, { userId: row.userId, provider: 'sinoutx:reconciled', model: row.model, managed: true }, { ...input, calls: 1 })
+    return reply.send({ ok: true })
+  })
   // ── App Settings ────────────────────────────────────────────────────────
 
   // GET /admin/settings
@@ -421,8 +453,9 @@ export async function adminRoutes(app: FastifyInstance, prisma: PrismaClient) {
   })
 
   app.post('/admin/managed/price-check', { preHandler: [authenticate, requireOwnerOrAdmin] }, async (req, reply) => {
-    const { slot } = z.object({ slot: z.enum(['ai', 'code', 'codeLight', 'codeStrong', 'codeRouter']) }).parse(req.body)
-    const model = slot === 'ai' ? getManagedAi() : slot === 'codeRouter' ? getManagedRouter()
+    const { slot } = z.object({ slot: z.enum(['ai', 'code', 'codeLight', 'codeStrong', 'codeRouter', ...Object.values(WORKER_SLOTS)]) }).parse(req.body)
+    const role = WORKER_ROLES.find(role => WORKER_SLOTS[role] === slot)
+    const model = role ? getManagedWorker(role) : slot === 'ai' ? getManagedAi() : slot === 'codeRouter' ? getManagedRouter()
       : getManagedCode(slot === 'codeLight' ? 'light' : slot === 'codeStrong' ? 'strong' : 'medium')
     if (!model || model.provider !== 'openrouter') return reply.send({ status: 'unknown' })
     return reply.send(await checkPriceCap(model.model, model.maxPrice))
@@ -454,6 +487,11 @@ export async function adminRoutes(app: FastifyInstance, prisma: PrismaClient) {
       codeLight: slot.optional(),
       codeStrong: slot.optional(),
       codeRouter: slot.optional(),
+      codeResearch: slot.optional(),
+      codeCoding: slot.optional(),
+      codeDocuments: slot.optional(),
+      codeOperations: slot.optional(),
+      codeReview: slot.optional(),
     } satisfies Record<typeof MANAGED_SLOTS[number], unknown>
 
     const body = z.object(shape).parse(req.body)
@@ -471,7 +509,7 @@ export async function adminRoutes(app: FastifyInstance, prisma: PrismaClient) {
     // that must always complete fast — it must never sit blocked behind a
     // third-party HTTP call. This found that out the hard way: awaited here,
     // one slow/hung fetch to OpenRouter froze the Save button for every admin.
-    const TOKEN_SLOTS = ['ai', 'vision', 'embeddings', 'code', 'codeLight', 'codeStrong', 'codeRouter'] as const
+    const TOKEN_SLOTS = MANAGED_SLOTS.filter(slot => slot !== 'image')
     for (const key of TOKEN_SLOTS) {
       const s = body[key]
       if (!s || s.provider !== 'openrouter' || !s.model) continue

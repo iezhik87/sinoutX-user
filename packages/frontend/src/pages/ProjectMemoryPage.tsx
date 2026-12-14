@@ -5,21 +5,32 @@ import { BrainCircuit, Loader2, Trash2 } from 'lucide-react'
 import { pageApi } from '@/api/client'
 import { Header } from '@/components/layout/Header'
 import { BlockEditor } from '@/components/editor/BlockEditor'
+import { useLanguageStore } from '@/stores/languageStore'
 import { useT } from '@/i18n'
 
 const EMPTY_DOC = { type: 'doc', content: [] }
 
 export function ProjectMemoryPage() {
-  const t = useT()
-  const qc = useQueryClient()
   const { projectId } = useParams<{ projectId: string }>()
+  return projectId ? <MemoryDocument key={projectId} projectId={projectId}/> : null
+}
+
+function MemoryDocument({ projectId }: { projectId: string }) {
+  const t = useT()
+  const language = useLanguageStore(s => s.language)
+  const qc = useQueryClient()
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const editingRef = useRef(false)
-  const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const version = useRef<string>()
+  const revision = useRef(0)
+  const [draft, setDraft] = useState<Record<string, unknown>>()
+  const warning = language === 'en' ? 'Could not save. Copy your edits and reload the page to see the latest version.'
+    : language === 'be' ? 'Не ўдалося захаваць. Скапіруйце праўкі і абнавіце старонку.'
+    : 'Не удалось сохранить. Скопируйте правки и обновите страницу, чтобы увидеть последнюю версию.'
   const lastStampRef = useRef<string | null>(null)
   const [editorKey, setEditorKey] = useState(0)
 
-  const { data: page, isLoading } = useQuery({
+  const { data: page, isLoading, isError } = useQuery({
     queryKey: ['memory-page', projectId],
     queryFn: () => pageApi.getMemoryPage(projectId!),
     enabled: !!projectId,
@@ -31,42 +42,38 @@ export function ProjectMemoryPage() {
     staleTime: Infinity,
   })
 
-  // Reflect external updates: when the page changes (new updatedAt) and the user
-  // isn't mid-edit, remount the editor so the fresh content shows immediately.
   useEffect(() => {
-    const stamp = (page as { updatedAt?: string } | undefined)?.updatedAt ?? null
-    if (!stamp) return
-    if (lastStampRef.current === null) { lastStampRef.current = stamp; return }
-    if (stamp !== lastStampRef.current) {
-      lastStampRef.current = stamp
-      if (!editingRef.current) setEditorKey((k) => k + 1)
-    }
+    if (!page || editingRef.current) return
+    if (lastStampRef.current && lastStampRef.current !== page.updatedAt) setEditorKey(k => k+1)
+    lastStampRef.current = page.updatedAt ?? null
+    version.current = page.updatedAt
   }, [page])
 
   const saveMutation = useMutation({
-    mutationFn: (content: Record<string, unknown>) =>
-      pageApi.update(page!.id, { content }),
-  })
-
-  const clearMutation = useMutation({
-    mutationFn: () => pageApi.update(page!.id, { content: EMPTY_DOC }),
-    onSuccess: () => {
-      qc.setQueryData(['memory-page', projectId], (p: typeof page) => p ? { ...p, content: EMPTY_DOC } : p)
-      setEditorKey((k) => k + 1) // remount the editor with the cleared content
+    scope: { id: 'memory-' + projectId },
+    mutationFn: async ({ content }: { content: Record<string, unknown>; seq: number }) => {
+      const saved = await pageApi.update(page!.id, { content, expectedUpdatedAt: version.current })
+      version.current = saved.updatedAt
+      return saved
+    },
+    onSuccess: (saved, {seq, content}) => {
+      if (seq !== revision.current) return
+      editingRef.current = false
+      lastStampRef.current = saved.updatedAt ?? null
+      setDraft(undefined)
+      qc.setQueryData(['memory-page', projectId], saved)
+      if (content === EMPTY_DOC) setEditorKey(k => k+1)
+      void qc.invalidateQueries({ queryKey: ['dashboard-stats'] })
     },
   })
 
   const scheduleAutosave = useCallback((content: Record<string, unknown>) => {
-    // Mark active editing so an incoming external update won't remount and
-    // clobber what the user is typing; clear the flag after a short idle.
     editingRef.current = true
-    if (idleTimer.current) clearTimeout(idleTimer.current)
-    idleTimer.current = setTimeout(() => { editingRef.current = false }, 5000)
+    setDraft(content)
+    const seq = ++revision.current
     if (saveTimer.current) clearTimeout(saveTimer.current)
-    saveTimer.current = setTimeout(() => {
-      saveMutation.mutate(content)
-    }, 1500)
-  }, [page?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+    saveTimer.current = setTimeout(() => saveMutation.mutate({content,seq}), 900)
+  }, [saveMutation.mutate])
 
   return (
     <div className="flex flex-col h-full">
@@ -75,12 +82,15 @@ export function ProjectMemoryPage() {
           <div className="flex items-center gap-3 text-xs text-slate-500">
             {page && (
               <button
-                onClick={() => { if (confirm(t.projectMemory.clearConfirm)) clearMutation.mutate() }}
-                disabled={clearMutation.isPending}
+                onClick={() => { if (confirm(t.projectMemory.clearConfirm)) {
+                  if (saveTimer.current) clearTimeout(saveTimer.current)
+                  saveMutation.mutate({content: EMPTY_DOC,seq: ++revision.current})
+                } }}
+                disabled={saveMutation.isPending}
                 className="flex items-center gap-1.5 text-slate-500 hover:text-red-400 transition-colors"
                 title={t.projectMemory.clear}
               >
-                {clearMutation.isPending ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                {saveMutation.isPending ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
                 {t.projectMemory.clear}
               </button>
             )}
@@ -91,6 +101,8 @@ export function ProjectMemoryPage() {
         }
       />
 
+      {isError && <p role="alert" className="p-4">{language === 'en' ? 'Memory unavailable' : 'Память недоступна'}</p>}
+      {saveMutation.isError && <p role="alert" className="text-amber-500 p-3 text-sm">{warning}</p>}
       {isLoading && (
         <div className="flex-1 flex items-center justify-center">
           <Loader2 size={24} className="animate-spin text-slate-500" />
@@ -109,7 +121,7 @@ export function ProjectMemoryPage() {
             </p>
             <BlockEditor
               key={editorKey}
-              content={page.content as Record<string, unknown>}
+              content={draft ?? page.content}
               editable
               onChange={scheduleAutosave}
             />

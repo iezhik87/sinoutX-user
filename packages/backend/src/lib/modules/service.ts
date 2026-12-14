@@ -1,5 +1,6 @@
 import type { PrismaClient, Prisma } from '@prisma/client'
 import { ManifestSchema, localized, type Manifest } from './manifest.js'
+import { memory } from '../../data/modules/memory.js'
 import { BUILTIN_MANIFESTS } from '../../data/modules/index.js'
 import { isSafeWebhookUrl } from '../webhook.js'
 
@@ -35,7 +36,7 @@ export interface CatalogItem {
 }
 
 export async function listCatalog(prisma: PrismaClient): Promise<CatalogItem[]> {
-  const mods = await prisma.module.findMany({ orderBy: { createdAt: 'asc' } })
+  const mods = await prisma.module.findMany({ where: { moduleId: { not: 'memory' } }, orderBy: { createdAt: 'asc' } })
   return mods.map((mod) => {
     const m = mod.manifest as unknown as Manifest
     return { moduleId: mod.moduleId, version: mod.version, source: mod.source, name: m.name, description: m.description, icon: m.icon, disclaimer: m.disclaimer }
@@ -43,6 +44,7 @@ export async function listCatalog(prisma: PrismaClient): Promise<CatalogItem[]> 
 }
 
 export async function getManifest(prisma: PrismaClient, moduleId: string): Promise<Manifest | null> {
+  if (moduleId === 'memory') return null
   const mod = await prisma.module.findUnique({ where: { moduleId } })
   if (!mod) return null
   const parsed = ManifestSchema.safeParse(mod.manifest)
@@ -57,6 +59,7 @@ export async function importManifest(prisma: PrismaClient, raw: unknown): Promis
     return { ok: false, error: `${i?.path.join('.') || 'manifest'}: ${i?.message}` }
   }
   const m = parsed.data
+  if (m.id === 'memory') return { ok: false, error: 'Reserved agent memory storage' }
   await prisma.module.upsert({
     where: { moduleId: m.id },
     update: { version: m.version, manifest: asJson(m), source: 'imported' },
@@ -95,13 +98,37 @@ export async function listInstalled(prisma: PrismaClient, workspaceId: string): 
   const projects = await prisma.project.findMany({
     where: { workspaceId, isModule: true }, select: { moduleId: true },
   })
-  return projects.map((p) => p.moduleId).filter((x): x is string => !!x)
+  return projects.map((p) => p.moduleId).filter((x): x is string => !!x && x !== 'memory')
 }
 
 // Scaffold a module-project + its collections/views + seed records.
+// Agent memory has its own lifecycle. Keep historical project/collection IDs
+// (including MCP's moduleId marker) and never depend on the module catalog.
+export async function agentMemoryStore(prisma: PrismaClient, workspaceId: string, create = false) {
+  const lookup = async (db: Prisma.TransactionClient) => db.project.findFirst({
+    where: { workspaceId, moduleId: 'memory', isModule: true }, orderBy: { createdAt: 'asc' },
+    select: { id: true, collections: { select: { id: true, key: true } } },
+  })
+  const existing = await lookup(prisma)
+  if (!create || (existing && memory.collections.every(c => existing.collections.some(x => x.key === c.key)))) return existing
+  return prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM workspaces WHERE id = ${workspaceId} FOR UPDATE`
+    const store = await lookup(tx) ?? await tx.project.create({
+      data: { workspaceId, name: 'Память агента', icon: memory.icon, isModule: true, moduleId: 'memory' },
+    })
+    await syncModuleSchema(tx, store.id, 'memory', ManifestSchema.parse(memory))
+    return lookup(tx)
+  })
+}
+
 export async function installModule(
   prisma: PrismaClient, workspaceId: string, moduleId: string, userId: string,
 ): Promise<{ ok: true; projectId: string } | { ok: false; error: string }> {
+  // Older MCP clients bootstrap via this endpoint.
+  if (moduleId === 'memory') {
+    const store = await agentMemoryStore(prisma, workspaceId, true)
+    return store ? { ok: true, projectId: store.id } : { ok: false, error: 'Memory unavailable' }
+  }
   const m = await getManifest(prisma, moduleId)
   if (!m) return { ok: false, error: 'Module not found' }
 
@@ -139,7 +166,7 @@ export async function installModule(
 
 // Upsert a project's collections + views from the manifest (additive; never
 // touches records). Shared by install and the boot-time re-sync.
-async function syncModuleSchema(prisma: PrismaClient, projectId: string, moduleId: string, m: Manifest): Promise<void> {
+async function syncModuleSchema(prisma: Prisma.TransactionClient, projectId: string, moduleId: string, m: Manifest): Promise<void> {
   for (const [ci, c] of m.collections.entries()) {
     const col = await prisma.collection.upsert({
       where: { projectId_key: { projectId, key: c.key } },
@@ -197,8 +224,9 @@ async function migrateMedcardConditions(prisma: PrismaClient, projectId: string)
 
 // Remove the module-project (cascades collections/records/views). Data is deleted.
 export async function uninstallModule(prisma: PrismaClient, workspaceId: string, moduleId: string): Promise<boolean> {
+  if (moduleId === 'memory') return false
   const project = await prisma.project.findFirst({ where: { workspaceId, isModule: true, moduleId } })
-  if (!project) return false
+  if (!project || project.moduleId === 'memory') return false
   await prisma.project.delete({ where: { id: project.id } })
   return true
 }
@@ -228,7 +256,7 @@ export async function listMine(prisma: PrismaClient, workspaceId: string): Promi
     ? await prisma.module.findMany({ where: { moduleId: { in: ids } }, select: { moduleId: true, source: true } })
     : []
   const sourceById = new Map(mods.map((m) => [m.moduleId, m.source]))
-  return projects.map((p) => ({
+  return projects.filter(p => p.moduleId !== 'memory').map((p) => ({
     projectId: p.id,
     moduleId: p.moduleId,
     name: p.name,
@@ -241,8 +269,8 @@ export async function listMine(prisma: PrismaClient, workspaceId: string): Promi
 // records. Unlike uninstallModule this works for custom modules too, which have
 // no moduleId to look up by.
 export async function removeModuleProject(prisma: PrismaClient, workspaceId: string, projectId: string): Promise<boolean> {
-  const project = await prisma.project.findFirst({ where: { id: projectId, workspaceId, isModule: true }, select: { id: true } })
-  if (!project) return false
+  const project = await prisma.project.findFirst({ where: { id: projectId, workspaceId, isModule: true }, select: { id: true, moduleId: true } })
+  if (!project || project.moduleId === 'memory') return false
   await prisma.project.delete({ where: { id: project.id } })
   return true
 }

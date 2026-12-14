@@ -15,7 +15,7 @@
 // old row keeps the price that actually applied.
 
 import type { PrismaClient } from '@prisma/client'
-import { getManagedAi, getManagedCode, getManagedRouter, getManagedVision, getManagedEmbeddings, getManagedImage } from './managed.js'
+import { getManagedAi, getManagedCode, getManagedRouter, getManagedWorker, WORKER_ROLES, WORKER_SLOTS, getManagedVision, getManagedEmbeddings, getManagedImage } from './managed.js'
 
 export interface ModelPrice {
   /** Fresh input, per 1M tokens. */
@@ -170,7 +170,7 @@ export async function primePricing(prisma: PrismaClient): Promise<void> {
 
 // ─── Prices of what is actually running ───────────────────────────────────────
 
-export type PricingSlotId = 'ai' | 'vision' | 'embeddings' | 'image' | 'code' | 'codeLight' | 'codeStrong' | 'codeRouter'
+export type PricingSlotId = 'ai' | 'vision' | 'embeddings' | 'image' | 'code' | 'codeLight' | 'codeStrong' | 'codeRouter' | typeof WORKER_SLOTS[typeof WORKER_ROLES[number]]
 
 export interface PricingSlot {
   slot: PricingSlotId
@@ -219,6 +219,7 @@ export function activePricingSlots(): PricingSlot[] {
       return s ? [tokens(s.slot, s.provider, s.model)] : []
     }),
     ...(getManagedRouter() ? [tokens('codeRouter', getManagedRouter()!.provider, getManagedRouter()!.model)] : []),
+    ...WORKER_ROLES.flatMap(role => { const s = getManagedWorker(role); return s ? [tokens(s.slot, s.provider, s.model)] : [] }),
     tokens('vision', vision?.provider ?? null, vision?.model),
     // The embeddings slot stores no provider name — only a base URL and a model.
     tokens('embeddings', null, emb?.model),

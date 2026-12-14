@@ -173,9 +173,10 @@ export async function collectionsRoutes(app: FastifyInstance, prisma: PrismaClie
     const cp = await collectionProjectWs(prisma, collectionId)
     if (!cp) return reply.status(404).send({ error: 'Not found' })
     if (await denyIfNoProjectAccess(prisma, cp.projectId, req.authUser!.id, reply)) return
+    const { topic } = z.object({ topic: z.string().min(1).max(512).optional() }).parse(req.query)
     const records = await prisma.collectionRecord.findMany({
-      where: { collectionId },
-      orderBy: { createdAt: 'asc' },
+      where: { collectionId, ...(topic ? { data: { path: ['topic'], equals: topic } } : {}) },
+      orderBy: topic ? { updatedAt: 'desc' } : { createdAt: 'asc' },
       take: 5000,
     })
     // Never ship secret ciphertext/plaintext in bulk — only which keys are set.
@@ -204,11 +205,28 @@ export async function collectionsRoutes(app: FastifyInstance, prisma: PrismaClie
     if (!cp) return reply.status(404).send({ error: 'Not found' })
     if (await denyIfNoProjectAccess(prisma, cp.projectId, req.authUser!.id, reply, { write: true })) return
     const wsId = cp.workspaceId
-    const secretKeys = secretKeysOf((await prisma.collection.findUnique({ where: { id: collectionId }, select: { fields: true } }))?.fields)
+    const col = await prisma.collection.findUnique({ where: { id: collectionId }, select: { fields: true, moduleId: true, key: true } })
+    const secretKeys = secretKeysOf(col?.fields)
     const stored = secretKeys.length ? encodeSecrets(data, secretKeys) : data
-    const rec = await prisma.collectionRecord.create({
-      data: { collectionId, data: stored as object, createdBy: req.authUser!.id },
-    })
+    const create = { collectionId, data: stored as object, createdBy: req.authUser!.id }
+    // Code documents are keyed by project topic AND title. Serialize first writes
+    // so concurrent saves update one document rather than adding duplicate facts.
+    const topic = typeof data.topic === 'string' ? data.topic : ''
+    const title = typeof data.memoryTitle === 'string' ? data.memoryTitle.trim() : ''
+    const rec = col?.moduleId === 'memory' && col.key === 'facts' && topic.startsWith('code:') && title
+      ? await prisma.$transaction(async tx => {
+        await tx.$queryRaw`SELECT id FROM collections WHERE id = ${collectionId} FOR UPDATE`
+        const previous = await tx.collectionRecord.findFirst({
+          where: { collectionId, AND: [{ data: { path: ['topic'], equals: topic } }, { data: { path: ['memoryTitle'], equals: title } }] },
+          orderBy: { updatedAt: 'desc' },
+        })
+        if (!previous) return tx.collectionRecord.create({ data: create })
+        const before = previous.data as Record<string,unknown>
+        if (typeof before.text === 'string' && before.text !== data.text) {
+          await tx.memoryRevision.create({ data: { recordId: previous.id, action: 'code', text: before.text } })
+        }
+        return tx.collectionRecord.update({ where: { id: previous.id }, data: { data: stored as object } })
+      }) : await prisma.collectionRecord.create({ data: create })
     void getEmbeddingsConfig(wsId, prisma).then((cfg) => cfg && indexRecord(prisma, rec, wsId, cfg)).catch(() => {})
     publish({ type: 'record.created', workspaceId: wsId, projectId: cp.projectId, collectionId, recordId: rec.id }).catch(() => {})
     return reply.status(201).send(maskRecord(rec))
@@ -598,6 +616,8 @@ export async function collectionsRoutes(app: FastifyInstance, prisma: PrismaClie
     const wsId = await collectionWorkspace(prisma, collectionId)
     if (!wsId) return reply.status(404).send({ error: 'Not found' })
     if (await denyIfNotMember(prisma, wsId, req.authUser!.id, reply)) return
+    const target = await prisma.collection.findUnique({ where: { id: collectionId }, select: { project: { select: { moduleId: true } } } })
+    if (target?.project.moduleId === 'memory') return reply.status(409).send({ error: 'Protected agent memory collection' })
     await prisma.collection.delete({ where: { id: collectionId } })
     return reply.status(204).send()
   })

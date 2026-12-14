@@ -40,12 +40,12 @@ export function CreateProjectModal({ open, onClose }: Props) {
   const [useAi, setUseAi] = useState(false)
   const [aiTemplate, setAiTemplate] = useState<ProjectTemplate>('basic')
   const [aiInstructions, setAiInstructions] = useState('')
-  const [genTasks, setGenTasks] = useState(true)
+  const [genTasks, setGenTasks] = useState(false)
   const [genNotes, setGenNotes] = useState(true)
 
   function reset() {
     setName(''); setUseAi(false); setAiTemplate('basic'); setAiInstructions('')
-    setGenTasks(true); setGenNotes(true)
+    setGenTasks(false); setGenNotes(true)
   }
 
   const createProject = useMutation({
@@ -136,7 +136,7 @@ export function CreateProjectModal({ open, onClose }: Props) {
                 <input type="checkbox" checked={genNotes} onChange={(e) => setGenNotes(e.target.checked)} className="accent-primary-600" />
                 <span className="text-sm text-slate-300">{ac.genNotes}</span>
               </label>
-              {(!genTasks || !genNotes) && (
+              {(!genTasks && !genNotes) && (
                 <p className="text-xs text-slate-500">{ac.onlyPages}</p>
               )}
             </div>

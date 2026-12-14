@@ -1,6 +1,8 @@
+import { ReminderFields } from '@/components/common/ReminderFields'
+import { localDateTime, savedDate, browserTimeZone } from '@/lib/planning'
 import { useState, KeyboardEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Loader2, Calendar, RefreshCw, Trash2, Bell, CheckSquare, Square, Plus, X, Sparkles, ChevronDown, ChevronRight, History } from 'lucide-react'
+import { Loader2, Calendar, RefreshCw, Trash2, CheckSquare, Square, Plus, X, Sparkles, ChevronDown, ChevronRight, History } from 'lucide-react'
 import { taskApi, commentApi, graphApi, aiApi, type Task, type TaskStatus, type TaskPriority } from '@/api/client'
 import { Modal } from '@/components/common/Modal'
 import { PRIORITY_CONFIG, STATUS_CONFIG } from './TaskCard'
@@ -26,22 +28,10 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
   const [description, setDescription] = useState<Record<string, unknown> | null>(task.description)
   const [status, setStatus] = useState<TaskStatus>(task.status)
   const [priority, setPriority] = useState<TaskPriority>(task.priority)
-  const [startDate, setStartDate] = useState(
-    task.startDate ? new Date(task.startDate).toISOString().slice(0, 10) : '',
-  )
-  const [dueDate, setDueDate] = useState(
-    task.dueDate ? new Date(task.dueDate).toISOString().slice(0, 10) : '',
-  )
-  const [recurrenceRule, setRecurrenceRule] = useState(task.recurrenceRule ?? '')
-  const existingReminder = task.reminderAt?.[0] ? new Date(task.reminderAt[0]) : null
-  const [reminderDate, setReminderDate] = useState(
-    existingReminder ? existingReminder.toISOString().slice(0, 10) : '',
-  )
-  const [reminderTime, setReminderTime] = useState(
-    existingReminder
-      ? `${String(existingReminder.getHours()).padStart(2, '0')}:${String(existingReminder.getMinutes()).padStart(2, '0')}`
-      : '09:00',
-  )
+  const [startDate, setStartDate] = useState(localDateTime(task.startDate))
+  const [dueDate, setDueDate] = useState(localDateTime(task.dueDate))
+  const [recurrenceRule, setRecurrenceRule] = useState(task.isRecurring ? task.recurrenceRule ?? '' : '')
+  const [reminders, setReminders] = useState(task.reminderAt ?? [])
 
   type SubtaskItem = { id: string; title: string; status: TaskStatus; priority: TaskPriority }
   const [subtasks, setSubtasks] = useState<SubtaskItem[]>(() => (task.subtasks ?? []) as SubtaskItem[])
@@ -59,7 +49,8 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
   ]
 
   function invalidate() {
-    qc.invalidateQueries({ queryKey: ['tasks', task.projectId] })
+    qc.invalidateQueries({ queryKey: ['tasks'] })
+    qc.invalidateQueries({ queryKey: ['calendar-agenda'] })
     qc.invalidateQueries({ queryKey: ['tasks-analytics', task.projectId] })
     qc.invalidateQueries({ queryKey: ['tasks-calendar'] })
     qc.invalidateQueries({ queryKey: ['board'] })
@@ -72,13 +63,12 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
         description,
         status,
         priority,
-        startDate: startDate ? new Date(startDate).toISOString() : null,
-        dueDate: dueDate ? new Date(dueDate).toISOString() : null,
+        startDate: savedDate(startDate, task.startDate),
+        dueDate: savedDate(dueDate, task.dueDate),
+        timeZone: task.timeZone ?? browserTimeZone(),
         isRecurring: !!recurrenceRule,
         recurrenceRule: recurrenceRule || null,
-        reminderAt: reminderDate
-          ? [new Date(`${reminderDate}T${reminderTime}:00`).toISOString()]
-          : [],
+        reminderAt: JSON.stringify(reminders) === JSON.stringify(task.reminderAt ?? []) ? undefined : reminders,
         tagIds,
       }),
     onSuccess: () => { invalidate(); onClose() },
@@ -222,6 +212,7 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
   return (
     <Modal open onClose={onClose} title={t.tasks.editTask} className="max-w-lg">
       <form onSubmit={(e) => { e.preventDefault(); save.mutate() }} className="space-y-4">
+        {save.isError && <p role="alert" className="text-sm text-red-400">{save.error instanceof Error ? save.error.message : 'Не удалось сохранить задачу'}</p>}
         <textarea
           autoFocus
           value={title}
@@ -273,7 +264,7 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
               <Calendar size={11} /> {t.tasks.startDate}
             </label>
             <input
-              type="date"
+              type="datetime-local"
               value={startDate}
               onChange={(e) => setStartDate(e.target.value)}
               className="w-full bg-surface-950 border border-slate-700 rounded-md px-3 py-1.5 text-sm
@@ -285,7 +276,7 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
               <Calendar size={11} /> {t.tasks.dueDate}
             </label>
             <input
-              type="date"
+              type="datetime-local"
               value={dueDate}
               onChange={(e) => setDueDate(e.target.value)}
               min={startDate || undefined}
@@ -295,35 +286,7 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
           </div>
         </div>
 
-        <div>
-          <label className="text-xs text-slate-500 mb-1 flex items-center gap-1">
-            <Bell size={11} /> {t.tasks.reminder}
-          </label>
-          <div className="flex gap-2">
-            <input
-              type="date"
-              value={reminderDate}
-              onChange={(e) => setReminderDate(e.target.value)}
-              className="flex-1 bg-surface-950 border border-slate-700 rounded-md px-3 py-1.5 text-sm
-                         text-slate-200 focus:outline-none focus:ring-2 focus:ring-primary-500"
-            />
-            <input
-              type="time"
-              value={reminderTime}
-              onChange={(e) => setReminderTime(e.target.value)}
-              disabled={!reminderDate}
-              className={cn(
-                'w-28 bg-surface-950 border border-slate-700 rounded-md px-3 py-1.5 text-sm text-slate-200 focus:outline-none focus:ring-2 focus:ring-primary-500',
-                !reminderDate && 'opacity-40 cursor-not-allowed',
-              )}
-            />
-          </div>
-          {reminderDate && (
-            <p className="text-[11px] text-slate-600 mt-1">
-              {t.tasks.notification} {new Date(`${reminderDate}T${reminderTime}:00`).toLocaleString()}
-            </p>
-          )}
-        </div>
+        <ReminderFields value={reminders} onChange={setReminders} />
 
         <div>
           <label className="text-xs text-slate-500 mb-1 flex items-center gap-1">

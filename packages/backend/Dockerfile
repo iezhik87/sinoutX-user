@@ -1,11 +1,14 @@
-FROM node:22-alpine AS base
+# Alpine 3.24 still packages the PostgreSQL 16 tools used by the backup API.
+FROM node:22-alpine3.24 AS base
 WORKDIR /app
 # postgresql16-client — for pg_dump/pg_restore: the backup takes the WHOLE
 # database rather than a hand-written list of tables (such a list goes stale
 # silently with every new entity). The client version must match the server
 # declared in docker-compose.
 RUN apk add --no-cache curl openssl postgresql16-client \
-    chromium nss freetype harfbuzz ca-certificates ttf-freefont
+    chromium nss freetype harfbuzz ca-certificates font-freefont \
+    && pg_dump --version \
+    && pg_restore --version
 ENV PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 

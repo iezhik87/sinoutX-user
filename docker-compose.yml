@@ -70,6 +70,7 @@ services:
   # ═══ Web search (SearXNG metasearch) ═══
   searxng:
     image: searxng/searxng:latest
+    networks: [default, search_net]
     restart: unless-stopped
     volumes:
       # The settings file only, and read-only. Mounting the whole directory
@@ -121,6 +122,13 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
+      CODE_BUDGET_ENABLED: ${CODE_BUDGET_ENABLED:-false}
+      CODE_SUBSCRIPTION_ENABLED: ${CODE_SUBSCRIPTION_ENABLED:-false}
+      CODE_BUDGET_TASK_USD: ${CODE_BUDGET_TASK_USD:-1}
+      CODE_BUDGET_WINDOW_USD: ${CODE_BUDGET_WINDOW_USD:-2}
+      CODE_BUDGET_WEEK_USD: ${CODE_BUDGET_WEEK_USD:-10}
+      CODE_BUDGET_WINDOW_SECONDS: ${CODE_BUDGET_WINDOW_SECONDS:-18000}
+      CODE_BUDGET_MAX_OUTPUT: ${CODE_BUDGET_MAX_OUTPUT:-4096}
       PORT: 3010
       DATABASE_URL: postgresql://${DB_USER:-sinout}:${DB_PASSWORD}@postgres:5432/sinout
       REDIS_URL: redis://:${REDIS_PASSWORD:-}@redis:6379
@@ -139,6 +147,9 @@ services:
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3012}
       APP_URL: ${APP_URL:-}
       SEARXNG_URL: http://searxng:8080
+      SEARCH_SERVICE_ENABLED: ${SEARCH_SERVICE_ENABLED:-false}
+      SEARCH_SERVICE_URL: ${SEARCH_SERVICE_URL:-http://search-service:8092}
+      SEARCH_SERVICE_TOKEN: ${SEARCH_SERVICE_TOKEN:-}
       # Optional search API key. Our own SearXNG queries Google and Brave from
       # the server's address, and datacenter addresses are blocked silently —
       # it answers 200 with an empty list. A key works from any address.
@@ -270,6 +281,39 @@ services:
       - no-new-privileges:true
 
   # ═══ Optional browser search (separate from private lab sessions) ═══
+  # SinoutX Search: opt-in private orchestration, no public port or database access.
+  search-service:
+    profiles: [search]
+    build:
+      context: ./search-service
+    restart: unless-stopped
+    environment:
+      SEARCH_SERVICE_TOKEN: ${SEARCH_SERVICE_TOKEN:-}
+      SEARCH_API: ${SEARCH_API:-}
+      SEARCH_API_KEY: ${SEARCH_API_KEY:-}
+      SEARCH_CX: ${SEARCH_CX:-}
+      SEARXNG_URL: http://searxng:8080
+      BROWSER_SEARCH_MODE: ${BROWSER_SEARCH_MODE:-off}
+      BROWSER_SEARCH_URL: ${BROWSER_SEARCH_URL:-http://browser-search:8090}
+      BROWSER_SEARCH_TOKEN: ${BROWSER_SEARCH_TOKEN:-}
+    networks: [search_net, sandbox_net]
+    volumes:
+      - search_logs:/data
+    read_only: true
+    tmpfs:
+      - "/tmp:size=16m,noexec,nosuid"
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8092/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
   browser-search:
     profiles: [browser-search]
     build:
@@ -351,6 +395,8 @@ services:
 networks:
   # Main app network (all services use it by default).
   default: {}
+  # Only the SearXNG/search-service pair; the Search service never joins default.
+  search_net: {}
   # Sandbox: isolated, no internet (internal). Only the backend + executor join it.
   sandbox:
     internal: true
@@ -359,6 +405,7 @@ networks:
   sandbox_net: {}
 
 volumes:
+  search_logs:
   # Used by default (when *_DATA_DIR / UPLOADS_DIR are not set in .env).
   postgres_data:
   meili_data:

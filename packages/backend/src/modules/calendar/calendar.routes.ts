@@ -6,19 +6,30 @@ import {
   updateEventSchema,
   listEventsQuerySchema,
   eventParamsSchema,
+  agendaQuerySchema,
 } from './calendar.schema.js'
 import { z } from 'zod'
 import { denyIfNotMember, denyIfNoProjectAccess } from '../../lib/requireAccess.js'
+import { getAgenda } from './agenda.service.js'
 
 export async function calendarRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
   const service = new CalendarService(prisma)
 
+  fastify.get('/calendar/agenda', async (req, reply) => {
+    const query = agendaQuerySchema.parse(req.query)
+    if (query.workspaceId && await denyIfNotMember(prisma, query.workspaceId, req.authUser!.id, reply, { allowViewer: true })) return
+    if (query.projectId && await denyIfNoProjectAccess(prisma, query.projectId, req.authUser!.id, reply)) return
+    return reply.send(await getAgenda(prisma, query))
+  })
+
   // GET /events?projectId=&workspaceId=&from=&to=
   fastify.get('/events', async (req, reply) => {
     const query = listEventsQuerySchema.parse(req.query)
+    if (!query.workspaceId && !query.projectId) return reply.status(400).send({ error: 'Workspace or project required' })
     if (query.workspaceId) {
       if (await denyIfNotMember(prisma, query.workspaceId, req.authUser!.id, reply, { allowViewer: true })) return
-    } else if (query.projectId) {
+    }
+    if (query.projectId) {
       if (await denyIfNoProjectAccess(prisma, query.projectId, req.authUser!.id, reply)) return
     }
     return reply.send(await service.list(query))

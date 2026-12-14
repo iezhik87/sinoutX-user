@@ -8,6 +8,8 @@
 import type { PrismaClient } from '@prisma/client'
 import { costOf, margin, toMicroUsd, type UsageCost } from './pricing.js'
 import { debit, lowBalanceMicroUsd, usd } from './wallet.js'
+import { settleCodeBudget, recordProtectedUsage, markCodeBudget } from './taskBudget.js'
+import { config } from '../config/index.js'
 
 export interface TokenUsage {
   /** Fresh input tokens (a cache miss, the expensive kind). */
@@ -44,7 +46,7 @@ export function addUsage(total: TokenUsage, one: Partial<TokenUsage>): void {
   total.outputTokens += one.outputTokens ?? 0
   // Costs add up across the tool loop exactly like tokens do: the user
   // experienced one answer, and paid for every round-trip inside it.
-  if (one.costUsd) total.costUsd = (total.costUsd ?? 0) + one.costUsd
+  if (one.costUsd != null) total.costUsd = (total.costUsd ?? 0) + one.costUsd
   total.calls += 1
 }
 
@@ -67,14 +69,14 @@ export function parseOpenAIUsage(u: Record<string, unknown> | undefined): Partia
 
   // OpenRouter returns what it actually charged, in credits (= US dollars), on
   // every response and without being asked. Absent from every other endpoint,
-  // and absent here if zero or unparseable — then the price table decides.
+  // A reported zero is real (free/cached request), not an unknown price.
   const reported = Number(u.cost ?? 0)
 
   return {
     inputTokens: Math.max(0, prompt - cached),
     cachedInputTokens: cached,
     outputTokens: completion,
-    ...(Number.isFinite(reported) && reported > 0 ? { costUsd: reported } : {}),
+    ...(u.cost != null && Number.isFinite(reported) && reported >= 0 ? { costUsd: reported } : {}),
   }
 }
 
@@ -83,12 +85,13 @@ export function parseOpenAIUsage(u: Record<string, unknown> | undefined): Partia
  * and the caller falls back to the price table.
  */
 function reportedCost(usage: TokenUsage, managed: boolean): UsageCost | null {
-  if (!usage.costUsd || usage.costUsd <= 0) return null
+  if (usage.costUsd == null || !Number.isFinite(usage.costUsd) || usage.costUsd < 0) return null
   const costMicroUsd = toMicroUsd(usage.costUsd)
   return { costMicroUsd, chargedMicroUsd: managed ? toMicroUsd(usage.costUsd * margin()) : 0 }
 }
 
 export interface UsageOrigin {
+  budgetReservationId?: string
   workspaceId?: string
   userId?: string
   provider: string
@@ -108,6 +111,16 @@ export interface UsageOrigin {
  * row is bad, but killing a reply the user already read is worse.
  */
 export async function recordUsage(prisma: PrismaClient, origin: UsageOrigin, usage: TokenUsage): Promise<void> {
+  if (origin.budgetReservationId) {
+    try { await settleCodeBudget(prisma, origin.budgetReservationId, origin, usage) }
+    catch {
+      // No prompt, key or response text. The durable hold + receipt allow an
+      // operator to finish reconciliation after a DB outage without re-inference.
+      console.error('[budget] receipt pending', JSON.stringify({ id: origin.budgetReservationId, usage }))
+      await markCodeBudget(prisma, origin.budgetReservationId, 'uncertain').catch(() => {})
+    }
+    return
+  }
   if (!origin.workspaceId || !hasUsage(usage)) return
   const managed = origin.managed ?? false
   // An unpriced model (anything we never run on our own key) records zeros
@@ -115,33 +128,42 @@ export async function recordUsage(prisma: PrismaClient, origin: UsageOrigin, usa
   // Order matters: a fixed price (one generated image is one picture, not N
   // tokens) beats everything; then what the provider actually charged; the
   // table is the last resort, for endpoints that report no cost.
-  const cost = origin.fixedCost ?? reportedCost(usage, managed) ?? costOf(origin.model, usage, managed)
-  try {
-    await prisma.aiUsage.create({
-      data: {
-        workspaceId: origin.workspaceId,
-        userId: origin.userId ?? null,
-        provider: origin.provider,
-        model: origin.model,
-        inputTokens: usage.inputTokens,
-        cachedInputTokens: usage.cachedInputTokens,
-        outputTokens: usage.outputTokens,
-        calls: usage.calls,
-        managed,
-        source: origin.source ?? 'chat',
-        costMicroUsd: cost?.costMicroUsd ?? 0,
-        chargedMicroUsd: cost?.chargedMicroUsd ?? 0,
-      },
-    })
-  } catch (e) {
-    console.error('[usage] failed to record', (e as Error).message)
+  let cost = origin.fixedCost ?? reportedCost(usage, managed) ?? costOf(origin.model, usage, managed)
+  let protectedBalance: number | undefined
+  if (config.CODE_BUDGET_ENABLED && managed && cost && origin.userId) {
+    let result
+    try { result = await recordProtectedUsage(prisma, origin, usage, cost) }
+    catch { console.error('[budget] protected usage failed', origin.userId); return }
+    cost = { ...cost, chargedMicroUsd: result.charged }
+    protectedBalance = result.balance
+  } else {
+    try {
+      await prisma.aiUsage.create({
+        data: {
+          workspaceId: origin.workspaceId,
+          userId: origin.userId ?? null,
+          provider: origin.provider,
+          model: origin.model,
+          inputTokens: usage.inputTokens,
+          cachedInputTokens: usage.cachedInputTokens,
+          outputTokens: usage.outputTokens,
+          calls: usage.calls,
+          managed,
+          source: origin.source ?? 'chat',
+          costMicroUsd: cost?.costMicroUsd ?? 0,
+          chargedMicroUsd: cost?.chargedMicroUsd ?? 0,
+        },
+      })
+    } catch (e) {
+      console.error('[usage] failed to record', (e as Error).message)
+    }
   }
 
   // Money moves where the cost is written down. Splitting the two would sooner
   // or later grow a path that meters an answer without charging for it.
   if (!managed || !cost || cost.chargedMicroUsd <= 0 || !origin.userId) return
 
-  const left = await debit(prisma, origin.userId, cost.chargedMicroUsd)
+  const left = protectedBalance ?? await debit(prisma, origin.userId, cost.chargedMicroUsd)
   if (left === null) return
 
   // Spent into the ground → freeze writing too, not just the model. Dynamic

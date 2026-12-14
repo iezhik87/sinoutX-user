@@ -31,6 +31,7 @@ import { LoginPage } from '@/pages/LoginPage'
 import { TemplatesPage } from '@/pages/TemplatesPage'
 import { DrawPage } from '@/pages/DrawPage'
 import { FilesPage } from '@/pages/FilesPage'
+import { AgentMemoryPage } from '@/pages/AgentMemoryPage'
 import { ProjectMemoryPage } from '@/pages/ProjectMemoryPage'
 import { ModulesPage } from '@/pages/ModulesPage'
 import { CollectionPage } from '@/pages/CollectionPage'
@@ -167,6 +168,7 @@ function AppShell() {
   const chatAutoOpened = useRef(false)
   const { currentWorkspaceId } = useWorkspaceStore()
   const navigate = useNavigate()
+  const [aiBusy, setAiBusy] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
   const [aiSidebarWidth, setAiSidebarWidth] = useState(0)
   const [pomodoroOpen, setPomodoroOpen] = useState(false)
@@ -174,9 +176,13 @@ function AppShell() {
   const [aiInitialPrompt, setAiInitialPrompt] = useState<string | undefined>()
   const [aiInitialInstructions, setAiInitialInstructions] = useState<string | undefined>()
   const [aiInitialTemplateName, setAiInitialTemplateName] = useState<string | undefined>()
-  const [aiInitialGenTasks, setAiInitialGenTasks] = useState<boolean>(true)
+  const [aiInitialGenTasks, setAiInitialGenTasks] = useState<boolean>(false)
   const [aiInitialGenNotes, setAiInitialGenNotes] = useState<boolean>(true)
   const aiContext = useAiContext()
+  const [homeRequest, setHomeRequest] = useState<{ text: string; projectId?: string; projectName?: string; workspaceId?: string }>()
+  useEffect(() => {
+    if (!aiOpen || homeRequest?.workspaceId !== aiContext.workspaceId) setHomeRequest(undefined)
+  }, [aiOpen, aiContext.workspaceId, homeRequest])
 
   useEffect(() => {
     if (mobileApp && !chatAutoOpened.current) {
@@ -229,11 +235,12 @@ function AppShell() {
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{ template?: ProjectTemplate; prompt?: string; instructions?: string; templateName?: string; genTasks?: boolean; genNotes?: boolean }>).detail
+      setHomeRequest(undefined)
       if (detail?.template) setAiInitialTemplate(detail.template)
       if (detail?.prompt) setAiInitialPrompt(detail.prompt)
       if (detail?.instructions !== undefined) setAiInitialInstructions(detail.instructions)
       if (detail?.templateName !== undefined) setAiInitialTemplateName(detail.templateName)
-      setAiInitialGenTasks(detail?.genTasks ?? true)
+      setAiInitialGenTasks(detail?.genTasks ?? false)
       setAiInitialGenNotes(detail?.genNotes ?? true)
       setAiOpen(true)
     }
@@ -249,7 +256,14 @@ function AppShell() {
         <FrozenBanner />
         <RouteErrorBoundary resetKey={location.pathname}>
         <Routes>
-          <Route path="/" element={<DashboardPage />} />
+          <Route path="/" element={<DashboardPage aiBusy={aiBusy} key={aiContext.workspaceId} onAsk={(text, project) => {
+            setAiInitialTemplate(undefined)
+            setAiInitialPrompt(undefined)
+            setHomeRequest({ text, projectId: project?.id, projectName: project?.name, workspaceId: aiContext.workspaceId })
+            setAiOpen(true)
+          }} />} />
+          <Route path="/memory" element={<AgentMemoryPage />} />
+          <Route path="/calendar" element={<CalendarPage />} />
 
           {/* Project routes */}
           <Route path="/projects/:projectId" element={<ProjectPage />} />
@@ -304,8 +318,12 @@ function AppShell() {
       <AiSidebar
         open={aiOpen}
         fullScreen={mobileApp}
-        onClose={() => { setAiOpen(false); setAiInitialTemplate(undefined); setAiInitialPrompt(undefined); setAiInitialInstructions(undefined); setAiInitialTemplateName(undefined); setAiInitialGenTasks(true); setAiInitialGenNotes(true) }}
-        context={aiContext}
+        onClose={() => { setAiOpen(false); setAiInitialTemplate(undefined); setAiInitialPrompt(undefined); setAiInitialInstructions(undefined); setAiInitialTemplateName(undefined); setAiInitialGenTasks(false); setAiInitialGenNotes(true) }}
+        onBusyChange={setAiBusy}
+        homeRequest={homeRequest?.workspaceId === aiContext.workspaceId ? homeRequest : undefined}
+        context={homeRequest && homeRequest.workspaceId === aiContext.workspaceId
+          ? { workspaceId: homeRequest.workspaceId, projectId: homeRequest.projectId, projectName: homeRequest.projectName }
+          : aiContext}
         initialTemplate={aiInitialTemplate}
         initialTemplateName={aiInitialTemplateName}
         initialPrompt={aiInitialPrompt}

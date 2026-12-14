@@ -244,6 +244,15 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
             <span>{t.canvas.title}</span>
           </Link>
 
+          <Link to="/memory" className={cn('sidebar-item', pathname === '/memory' && 'active')}>
+            <BrainCircuit size={15} />
+            <span>{language === 'en' ? 'Agent memory' : language === 'be' ? 'Памяць агента' : 'Память агента'}</span>
+          </Link>
+          <Link to="/calendar" className={cn('sidebar-item', pathname === '/calendar' && 'active')}>
+            <Calendar size={15} />
+            <span>{t.projectViews.calendar}</span>
+          </Link>
+
           <Link to="/files" className={cn('sidebar-item', pathname === '/files' && 'active')}>
             <Paperclip size={15} />
             <span>{t.sidebar.files}</span>
@@ -332,7 +341,7 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
                 </button>
               </div>
               {!modCollapsed && <>
-              {projects.filter((p) => p.status !== 'ARCHIVED' && p.isModule).map((p) => (
+              {projects.filter((p) => p.status !== 'ARCHIVED' && p.isModule && p.moduleId !== 'memory').map((p) => (
                 <ProjectItem
                   key={p.id}
                   project={p}
@@ -346,7 +355,7 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
                   }}
                 />
               ))}
-              {projects.filter((p) => p.status !== 'ARCHIVED' && p.isModule).length === 0 && (
+              {projects.filter((p) => p.status !== 'ARCHIVED' && p.isModule && p.moduleId !== 'memory').length === 0 && (
                 <button onClick={() => navigate('/modules')} className="px-3 py-2 text-xs text-slate-600 hover:text-slate-400 text-left w-full">
                   {t.sidebar.noModules}
                 </button>

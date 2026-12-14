@@ -1,6 +1,5 @@
 import { medicalRecord } from './medical-record.js'
 import { finance } from './finance.js'
-import { memory } from './memory.js'
 import { personalGrowth } from './personal-growth.js'
 import { vault } from './vault.js'
 import { auto } from './auto.js'
@@ -10,7 +9,6 @@ import { auto } from './auto.js'
 export const BUILTIN_MANIFESTS: unknown[] = [
   medicalRecord,
   finance,
-  memory,
   personalGrowth,
   vault,
   auto,

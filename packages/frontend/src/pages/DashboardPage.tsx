@@ -1,25 +1,38 @@
-import { useState } from 'react'
+import './home.css'
+import { HomeAgenda, TodaySummary } from './HomeAgenda'
+import { useThemeStore } from '@/stores/themeStore'
+import { useState, useEffect } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { FolderKanban, FileText, CheckSquare, Plus, Loader2, Clock, Calendar, CheckCircle2, AlertTriangle, Star, Sparkles, Flame, Check, Cpu, Send, Blocks, ChevronRight } from 'lucide-react'
-import { workspaceApi, projectApi, pageApi, taskApi, calendarApi, habitApi, aiApi, type TaskStatus, type TaskPriority } from '@/api/client'
+import { FolderKanban, FileText, Plus, Loader2, Sparkles, Check, Cpu, Send, Blocks, ChevronRight, ArrowUp, ArrowDown, ArrowUpRight, Sun, Moon, SlidersHorizontal, Brain, Bot, CalendarDays, Flame, Globe, History, ListChecks } from 'lucide-react'
+import { workspaceApi, projectApi, pageApi, taskApi, calendarApi, habitApi, aiApi, type Project } from '@/api/client'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useAuthStore } from '@/stores/authStore'
 import { useBillingStore } from '@/stores/billingStore'
 import { Header } from '@/components/layout/Header'
 import { Modal } from '@/components/common/Modal'
 import { CreateProjectModal } from '@/components/project/CreateProjectModal'
-import { formatDate } from '@/lib/utils'
 import { renderIcon } from '@/components/common/EmojiPicker'
 import { stripLeadingEmoji } from '@/lib/displayText'
-import { STATUS_CONFIG, PRIORITY_CONFIG } from '@/components/tasks/TaskCard'
-import { cn } from '@/lib/utils'
 import { useT } from '@/i18n'
-import { formatDistanceToNow } from 'date-fns'
+import { format, formatDistanceToNow } from 'date-fns'
 import { getDateLocale, getIntlLocale } from '@/i18n/dateLocale'
 import { useLanguageStore } from '@/stores/languageStore'
 
-export function DashboardPage() {
+const blocks = ['day', 'resume', 'actions', 'memory', 'pages', 'tasks', 'habits'] as const
+type Block = typeof blocks[number]
+type Layout = { order: Block[]; hidden: Block[] }
+
+function loadLayout(key: string): Layout {
+  try {
+    const saved = JSON.parse(localStorage.getItem(key) || '{}')
+    const order = new Set<Block>(saved.order)
+    return { order: [...order, ...blocks.filter(b => !order.has(b))].filter(b => blocks.includes(b)),
+      hidden: blocks.filter(b => saved.hidden?.includes(b)) }
+  } catch { return { order: [...blocks], hidden: [] } }
+}
+
+export function DashboardPage({ aiBusy, onAsk }: { aiBusy: boolean; onAsk: (text: string, project?: Project) => void }) {
   const { currentWorkspaceId } = useWorkspaceStore()
   const { language } = useLanguageStore()
   const t = useT()
@@ -49,12 +62,7 @@ export function DashboardPage() {
     queryFn: () => projectApi.listByWorkspace(currentWorkspaceId!),
     enabled: !!currentWorkspaceId,
   })
-  // The project LIST shows real projects only — modules and the system Inbox
-  // live in their own sidebar sections. Page/task TOTALS, however, must still
-  // count what sits in Inbox, otherwise the tiles read 0 while the lists below
-  // clearly show pages and tasks.
-  const projects = allProjects.filter((p) => !p.isModule && !p.isSystem)
-  const countedProjects = allProjects.filter((p) => !p.isModule)
+  const projects = allProjects.filter(p => !p.isModule && !p.isSystem && p.status === 'ACTIVE')
 
   const { data: recentPages = [], isLoading: pagesLoading } = useQuery({
     queryKey: ['recent-pages', currentWorkspaceId],
@@ -64,7 +72,7 @@ export function DashboardPage() {
 
   const { data: activeTasks } = useQuery({
     queryKey: ['dashboard-tasks', currentWorkspaceId],
-    queryFn: () => taskApi.list({ workspaceId: currentWorkspaceId!, limit: 10 }),
+    queryFn: () => taskApi.list({ workspaceId: currentWorkspaceId!, limit: 10, includeClosed: false }),
     enabled: !!currentWorkspaceId,
     select: (d) => d.items.filter((t) => t.status === 'TODO' || t.status === 'IN_PROGRESS').slice(0, 6),
   })
@@ -75,8 +83,9 @@ export function DashboardPage() {
     enabled: !!currentWorkspaceId,
   })
 
-  const { data: dashboard } = useQuery({
+  const { data: dashboard, isError: dashboardError } = useQuery({
     queryKey: ['dashboard-stats', currentWorkspaceId],
+    refetchInterval: 60000,
     queryFn: () => projectApi.getDashboard(currentWorkspaceId!),
     enabled: !!currentWorkspaceId,
   })
@@ -87,7 +96,12 @@ export function DashboardPage() {
     enabled: !!currentWorkspaceId,
   })
 
-  const today = new Date().toISOString().slice(0, 10)
+  const [now, setNow] = useState(() => new Date())
+  useEffect(() => {
+    const timer = setInterval(() => setNow(new Date()), 60000)
+    return () => clearInterval(timer)
+  }, [])
+  const today = format(now, 'yyyy-MM-dd')
   const toggleHabit = useMutation({
     mutationFn: (id: string) => habitApi.toggle(id, today),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['habits', currentWorkspaceId] }),
@@ -99,10 +113,30 @@ export function DashboardPage() {
 
   const statsMap = new Map(dashboard?.projectStats.map((s) => [s.id, s]))
 
-  const totalPages = countedProjects.reduce((sum, p) => sum + (p._count?.pages ?? 0), 0)
-  const totalTasks = countedProjects.reduce((sum, p) => sum + (p._count?.tasks ?? 0), 0)
-  const overdueCount = dashboard?.overdueTasks.length ?? 0
-  const todayCount  = dashboard?.todayTasks.length ?? 0
+  const storageKey = 'sinoutx-home-' + user?.id + '-' + currentWorkspaceId
+  const [layout, setLayout] = useState(() => loadLayout(storageKey))
+  const [expanded, setExpanded] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [prompt, setPrompt] = useState('')
+  const [scope, setScope] = useState('')
+  const invalidScope = !!scope && !projects.some(p => p.id === scope)
+  const [web, setWeb] = useState(false)
+  const { theme, setTheme } = useThemeStore()
+  const dark = theme === 'dark' || theme === 'hud'
+  const l = (ru: string, en: string, be: string) => language === 'en' ? en : language === 'be' ? be : ru
+  const workspace = workspaces.find(w => w.id === currentWorkspaceId)
+  const viewer = workspace?.memberRole === 'VIEWER'
+  const writable = !!workspace && !frozen && !viewer
+  const canAsk = writable && !aiBusy
+  const save = (next: Layout) => {
+    setLayout(next)
+    localStorage.setItem(storageKey, JSON.stringify(next))
+  }
+  const move = (index: number, delta: number) => {
+    const order = [...layout.order]
+    order.splice(index + delta, 0, ...order.splice(index, 1))
+    save({ ...layout, order })
+  }
 
   const [weeklyReport, setWeeklyReport] = useState<string | null>(null)
   const [showReport, setShowReport] = useState(false)
@@ -171,7 +205,7 @@ Write a short executive summary (3-5 sentences), highlight risks, and give 2-3 r
   // заполненного аккаунта, пока списки едут.
   const isEmpty = !projectsLoading && !pagesLoading
     && projects.length === 0 && recentPages.length === 0
-  if (isEmpty && !firstRunSkipped && !frozen) {
+  if (isEmpty && !firstRunSkipped && writable) {
     const skip = () => {
       if (user) localStorage.setItem(`sinoutx-firstrun-${user.id}`, '1')
       setFirstRunSkipped(true)
@@ -219,237 +253,136 @@ Write a short executive summary (3-5 sentences), highlight risks, and give 2-3 r
     )
   }
 
+  const titles = {
+    day: l('Мой день','My day','Мой дзень'), resume: l('На чём остановились','Where you left off','На чым спыніліся'),
+    actions: l('Действия агента','Agent activity','Дзеянні агента'), memory: l('Память проектов','Project memory','Памяць праектаў'),
+    pages: t.dashboard.recentPages, tasks: t.dashboard.recentTasks, habits: t.growth.habitsTab,
+  }
+  const icons = { day: CalendarDays, resume: History, actions: Bot, memory: Brain, pages: FileText, tasks: ListChecks, habits: Flame }
+  const settings = l('Настроить главную','Customize home','Наладзіць галоўную')
+  const memories = dashboard?.memories ?? []
+  const latest = memories[0]
+  const actions = dashboard?.agentActions ?? []
+  const labels: Record<string, string> = {
+    web_search: l('Поиск в интернете','Web search','Пошук у інтэрнэце'),
+    create_task: l('Создание задачи','Create task','Стварэнне задачы'),
+    update_task: l('Обновление задачи','Update task','Абнаўленне задачы'),
+    create_page: l('Создание страницы','Create page','Стварэнне старонкі'),
+    update_page: l('Изменение страницы','Edit page','Змена старонкі'),
+    list_tasks: l('Просмотр задач','List tasks','Прагляд задач'),
+  }
+  const cards = projects.map(project => {
+    const page = recentPages.find(p => p.projectId === project.id)
+    return { project, page, date: page?.updatedAt || project.updatedAt }
+  }).sort((a,b) => Date.parse(b.date) - Date.parse(a.date))
+  const [hour, name] = [now.getHours(), user?.name?.trim().split(/\s+/)[0]]
+  const greeting = hour < 6 ? l('Доброй ночи','Good evening','Добрай ночы') : hour < 12 ? l('Доброе утро','Good morning','Добрай раніцы')
+    : hour < 18 ? l('Добрый день','Good afternoon','Добры дзень') : l('Добрый вечер','Good evening','Добры вечар')
+  const failure = l('Не удалось получить данные','Could not load data','Не ўдалося загрузіць даныя')
+  const empty = dashboardError ? failure : dashboard ? l('Пока нет записей','No entries yet','Пакуль няма запісаў') : '…'
+  const ask = (text: string, project?: Project) => {
+    onAsk(text, project)
+    setPrompt('')
+  }
+  const panels = {
+    day: currentWorkspaceId && <HomeAgenda {...{ today, dashboard, writable }} workspaceId={currentWorkspaceId}/>,
+    resume: latest ? <>
+      <Link className="home-row" to={'/projects/' + latest.projectId + '/memory'}>
+        <strong className="truncate">{latest.name}</strong><small className="ml-auto">{timeAgo(latest.updatedAt)}</small>
+      </Link>
+      <p className="home-excerpt">{latest.excerpt}</p>
+      <button className="home-action" disabled={!canAsk || !projects.some(p => p.id === latest.projectId)} onClick={() => ask(
+        l('Прочитай память проекта и открытые задачи. На чём остановились и какой следующий шаг?',
+          'Review project memory and open tasks. Where did we leave off and what is next?',
+          'Прачытай памяць праекта і адкрытыя задачы. На чым спыніліся і які наступны крок?'),
+        projects.find(p => p.id === latest.projectId))}><Sparkles size={15}/>{l('Продолжить с ИИ','Continue with AI','Працягнуць з ШІ')}</button>
+    </> : recentPages[0] ? <Link className="home-row" to={'/pages/' + recentPages[0].id}><FileText size={16}/>{recentPages[0].title}</Link> : <p>{empty}</p>,
+    actions: actions.length ? actions.map((a,i) => <div key={i} className="home-row">
+      <i className={'home-dot ' + a.status}/><span className="truncate">{labels[a.name] ?? a.name.replaceAll('_',' ')}</span>
+      {a.status === 'error' && <span className="home-late">{l('Ошибка','Error','Памылка')}</span>}
+      <small className="ml-auto">{timeAgo(a.createdAt)}</small></div>) : <p>{empty}</p>,
+    memory: memories.length ? memories.slice(0,4).map(m => <Link key={m.projectId} className="home-row" to={'/projects/' + m.projectId + '/memory'}>
+      <div className="min-w-0"><strong>{m.name}</strong><p className="line-clamp-2">{m.excerpt}</p></div><ArrowUpRight size={15}/></Link>) : <p>{empty}</p>,
+    pages: recentPages.length ? recentPages.map(p => <Link key={p.id} className="home-row" to={'/pages/' + p.id}>
+      <FileText size={15}/><span className="truncate">{p.title}</span><small className="ml-auto truncate">{p.project.name}</small>
+    </Link>) : <p>{t.dashboard.noRecentPages}</p>,
+    tasks: activeTasks?.length ? activeTasks.map(task => <Link key={task.id} className="home-row" to={'/projects/' + task.projectId + '/tasks?taskId=' + task.id}>
+      <ListChecks size={16}/><span className="truncate">{task.title}</span>
+      {task.dueDate && <small className="ml-auto">{format(new Date(task.dueDate),'dd.MM')}</small>}</Link>) : <p>{t.dashboard.noRecentTasks}</p>,
+    habits: habits.length ? habits.map(h => {
+      const done = !!h.entries?.some(e => e.date === today)
+      return <button className="home-row w-full" key={h.id} aria-pressed={done} disabled={!writable || toggleHabit.isPending}
+        onClick={() => toggleHabit.mutate(h.id)}><span className="home-check">{done && <Check size={14}/>}</span>{stripLeadingEmoji(h.name)}</button>
+    }) : <p>{empty}</p>,
+  }
   return (
     <div className="flex flex-col h-full">
-      <Header
-        title={t.dashboard.title}
-        actions={
-          currentWorkspaceId ? (
-            <button
-              onClick={() => generateReport.mutate()}
-              disabled={generateReport.isPending}
-              className="btn-ghost text-xs"
-            >
-              {generateReport.isPending
-                ? <Loader2 size={13} className="animate-spin" />
-                : <Sparkles size={13} />}
-              {t.dashboard.weeklyReport}
-            </button>
-          ) : undefined
-        }
-      />
-      <div className="flex-1 overflow-y-auto">
-        <div className="max-w-5xl mx-auto p-5 space-y-6">
-
-          {/* Stats strip */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <StatCard icon={<FolderKanban size={16} />} label={t.dashboard.projects} value={projects.length} />
-            <StatCard icon={<FileText size={16} />} label={t.dashboard.pages} value={totalPages} />
-            <StatCard icon={<CheckSquare size={16} />} label={t.dashboard.tasks} value={totalTasks} />
-            <StatCard
-              icon={<AlertTriangle size={16} />}
-              label={t.dashboard.overdueTasks}
-              value={overdueCount}
-              urgent={overdueCount > 0}
-            />
+      <Header title={t.dashboard.title} actions={<>
+        <button onClick={() => generateReport.mutate()} disabled={generateReport.isPending || !writable} className="btn-ghost text-xs" title={t.dashboard.weeklyReport}>
+          {generateReport.isPending ? <Loader2 size={15} className="animate-spin"/> : <Sparkles size={15}/>}
+          <span className="hidden md:inline">{t.dashboard.weeklyReport}</span>
+        </button>
+        <button className="btn-ghost" title={l('Сменить тему','Switch theme','Змяніць тэму')} onClick={() => setTheme(dark ? 'light' : 'dark')}>{dark ? <Sun size={16}/> : <Moon size={16}/>}</button>
+        <button className="btn-ghost" title={settings} onClick={() => setEditing(true)}><SlidersHorizontal size={16}/></button>
+      </>}/>
+      <div className="home-scroll flex-1 overflow-y-auto">
+        <div className="sx-home">
+          <div className="home-hero">
+            <div>{now.toLocaleDateString(intl,{ weekday:'long',day:'numeric',month:'long' })}</div>
+            <h1>{greeting}{name && ', ' + name}</h1>
+            {currentWorkspaceId && <TodaySummary workspaceId={currentWorkspaceId} today={today}
+              overdue={dashboardError ? undefined : dashboard?.overdueCount ?? dashboard?.overdueTasks.length}/>}
+            {dashboardError && <p role="alert">{failure}</p>}
           </div>
-
-          {/* Today + Overdue row */}
-          {((dashboard?.todayTasks.length ?? 0) > 0 || (dashboard?.overdueTasks.length ?? 0) > 0) && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {/* Today */}
-              <section className="bg-surface-900 border border-slate-800 rounded-xl p-4">
-                <SectionTitle icon={<Star size={13} className="text-yellow-400" />} label={t.dashboard.todayTasks} count={todayCount} />
-                {dashboard!.todayTasks.length === 0 ? (
-                  <EmptyState label={t.dashboard.noTodayTasks} />
-                ) : (
-                  <div className="space-y-1 mt-2">
-                    {dashboard!.todayTasks.map((task) => (
-                      <TaskRow key={task.id} task={task} />
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              {/* Overdue */}
-              <section className="bg-surface-900 border border-red-900/40 rounded-xl p-4">
-                <SectionTitle icon={<AlertTriangle size={13} className="text-red-400" />} label={t.dashboard.overdueTasks} count={overdueCount} urgent />
-                {dashboard!.overdueTasks.length === 0 ? (
-                  <EmptyState label={t.dashboard.noOverdueTasks} />
-                ) : (
-                  <div className="space-y-1 mt-2">
-                    {dashboard!.overdueTasks.map((task) => (
-                      <TaskRow key={task.id} task={task} overdue />
-                    ))}
-                  </div>
-                )}
-              </section>
+          <form className="home-box home-ask" onSubmit={e => {
+            e.preventDefault()
+            if (prompt.trim() && canAsk && !invalidScope) ask((web ? l('Найди в интернете: ','Search the web: ','Знайдзі ў інтэрнэце: ') : '') + prompt.trim(), projects.find(p => p.id === scope))
+          }}>
+            <textarea rows={2} value={prompt} onChange={e => setPrompt(e.target.value)}
+              placeholder={l('Спросите SinoutX или поручите задачу…','Ask SinoutX or delegate a task…','Спытайце SinoutX або даручыце задачу…')}
+              onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); e.currentTarget.form?.requestSubmit() } }}/>
+            <div className="home-line">
+              <label className="home-scope"><FolderKanban size={15}/>
+                <select aria-label={t.dashboard.projectsSection} value={scope} onChange={e => setScope(e.target.value)}>
+                  <option value="">{l('Всё пространство','Workspace','Уся прастора')}</option>
+                  {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+              <button type="button" className="home-scope" aria-pressed={web} onClick={() => setWeb(!web)}><Globe size={15}/>{l('Веб','Web','Вэб')}</button>
+              <button className="home-send ml-auto" disabled={!prompt.trim() || !canAsk || invalidScope} aria-label={l('Отправить','Send','Адправіць')}><ArrowUp size={20}/></button>
             </div>
-          )}
-
-          {/* Recent pages — compact horizontal strip */}
-          <section>
-            <SectionTitle icon={<Clock size={13} />} label={t.dashboard.recentPages} />
-            {recentPages.length === 0 ? (
-              <EmptyState label={t.dashboard.noRecentPages} />
-            ) : (
-              <div className="flex flex-wrap gap-2 mt-1">
-                {recentPages.slice(0, 8).map((page) => (
-                  <Link
-                    key={page.id}
-                    to={`/pages/${page.id}`}
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-surface-900 border border-slate-800 rounded-lg hover:border-slate-600 hover:text-slate-100 transition-colors group max-w-[260px]"
-                  >
-                    <span className="flex-shrink-0 text-slate-500">
-                      {renderIcon(page.icon ?? 'lucide:FileText', 12, undefined, 'FileText')}
-                    </span>
-                    <span className="text-xs text-slate-300 truncate group-hover:text-slate-100">
-                      {stripLeadingEmoji(page.title) || t.pages.untitled}
-                    </span>
-                    <span className="text-[10px] text-slate-600 flex-shrink-0 ml-1">{timeAgo(page.updatedAt)}</span>
-                  </Link>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* Main two-column layout */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-
-            {/* Left — Projects */}
-            <section>
-              <SectionTitle icon={<FolderKanban size={13} />} label={t.dashboard.projectsSection} />
-              <div className="space-y-1.5">
-                {projects.map((p) => {
-                  const stats = statsMap.get(p.id)
-                  const total = stats?.totalTasks ?? 0
-                  const done  = stats?.doneTasks ?? 0
-                  const pct   = total > 0 ? Math.round((done / total) * 100) : null
-                  return (
-                    <Link
-                      key={p.id}
-                      to={`/projects/${p.id}`}
-                      className="flex items-start gap-3 px-3 py-2.5 bg-surface-900 border border-slate-800 rounded-xl hover:border-slate-600 transition-colors group"
-                    >
-                      <span className="flex-shrink-0 mt-0.5 flex items-center justify-center w-8 h-8 rounded-lg
-                                       bg-gradient-to-br from-primary-500/15 to-primary-500/5
-                                       border border-primary-500/20 text-primary-300 shadow-inner">
-                        {renderIcon(p.icon ?? 'lucide:FolderKanban', 16, 'text-primary-300', 'FolderKanban')}
-                      </span>
-                      <div className="flex-1 min-w-0">
-                        <p className="text-sm font-medium text-slate-200 truncate group-hover:text-white">{stripLeadingEmoji(p.name)}</p>
-                        {pct !== null && (
-                          <div className="mt-1.5 flex items-center gap-2">
-                            <div className="flex-1 h-1 bg-slate-800 rounded-full overflow-hidden">
-                              <div
-                                className="h-full rounded-full transition-all duration-500"
-                                style={{ width: `${pct}%`, backgroundColor: pct === 100 ? '#22c55e' : '#6366f1' }}
-                              />
-                            </div>
-                            <span className="text-[10px] text-slate-600 flex-shrink-0">{done}/{total}</span>
-                          </div>
-                        )}
-                      </div>
-                      <span className="text-xs text-slate-700 flex-shrink-0 mt-0.5">{formatDate(p.updatedAt)}</span>
-                    </Link>
-                  )
-                })}
-                <button
-                  onClick={() => setShowCreate(true)}
-                  className="flex items-center gap-2 px-3 py-2 w-full rounded-xl text-slate-600 hover:text-slate-400 hover:bg-surface-800 transition-colors text-sm"
-                >
-                  <Plus size={13} /> {t.dashboard.newProject}
-                </button>
-              </div>
-            </section>
-
-            {/* Right — Tasks + Events */}
-            <div className="space-y-6">
-              <section>
-                <SectionTitle icon={<CheckCircle2 size={13} />} label={t.dashboard.recentTasks} />
-                {!activeTasks || activeTasks.length === 0 ? (
-                  <EmptyState label={t.dashboard.noRecentTasks} />
-                ) : (
-                  <div className="space-y-0.5">
-                    {activeTasks.map((task) => {
-                      const cfg = STATUS_CONFIG[task.status as TaskStatus]
-                      const Icon = cfg.icon
-                      const isOverdue = task.dueDate && new Date(task.dueDate) < new Date()
-                      return (
-                        <Link
-                          key={task.id}
-                          to={`/projects/${task.projectId}/tasks?taskId=${task.id}`}
-                          className="flex items-center gap-2.5 px-3 py-2 rounded-lg hover:bg-surface-800 transition-colors group"
-                        >
-                          <Icon size={13} className={cn('flex-shrink-0', cfg.color)} />
-                          <span className="flex-1 text-sm text-slate-300 truncate group-hover:text-slate-100">
-                            {stripLeadingEmoji(task.title)}
-                          </span>
-                          {task.dueDate && (
-                            <span className={cn('text-xs flex-shrink-0', isOverdue ? 'text-red-400' : 'text-slate-600')}>
-                              {new Date(task.dueDate).toLocaleDateString(intl, { day: 'numeric', month: 'short' })}
-                            </span>
-                          )}
-                        </Link>
-                      )
-                    })}
-                  </div>
-                )}
-              </section>
-
-              <section className="border-t border-slate-800 pt-4">
-                <SectionTitle icon={<Calendar size={13} />} label={t.dashboard.upcomingEvents} />
-                {upcomingEvents.length === 0 ? (
-                  <EmptyState label={t.dashboard.noEvents} />
-                ) : (
-                  <div className="space-y-0.5">
-                    {upcomingEvents.slice(0, 6).map((event) => (
-                      <div key={event.id} className="flex items-center gap-2.5 px-3 py-2 rounded-lg">
-                        <div className="w-2 h-2 rounded-full flex-shrink-0" style={{ backgroundColor: event.color ?? '#6366f1' }} />
-                        <span className="flex-1 text-sm text-slate-300 truncate">{stripLeadingEmoji(event.title)}</span>
-                        <span className="text-xs text-slate-600 flex-shrink-0">
-                          {new Date(event.startAt).toLocaleDateString(intl, { day: 'numeric', month: 'short' })}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-
-              {/* Habits — today */}
-              {habits.length > 0 && (
-                <section className="border-t border-slate-800 pt-4">
-                  <SectionTitle icon={<Flame size={13} className="text-orange-400" />} label={t.growth.habitsTab} />
-                  <div className="space-y-0.5">
-                    {habits.slice(0, 6).map((h) => {
-                      const done = h.entries?.some((e) => e.date === today)
-                      return (
-                        <button
-                          key={h.id}
-                          onClick={() => toggleHabit.mutate(h.id)}
-                          className="flex items-center gap-2.5 px-3 py-2 w-full rounded-lg hover:bg-surface-800 transition-colors group text-left"
-                        >
-                          <span
-                            className="w-4 h-4 rounded-full flex items-center justify-center flex-shrink-0 border transition-colors"
-                            style={done
-                              ? { background: '#22c55e', borderColor: '#22c55e' }
-                              : { borderColor: 'var(--border-strong)' }}
-                          >
-                            {done && <Check size={11} className="text-white" />}
-                          </span>
-                          <span className={cn('flex-1 text-sm truncate', done ? 'text-slate-500 line-through' : 'text-slate-300 group-hover:text-slate-100')}>
-                            {stripLeadingEmoji(h.name)}
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                </section>
-              )}
-            </div>
+          </form>
+          <div className="home-line home-heading">
+            <h2>{l('Продолжить работу','Continue working','Працягнуць працу')}</h2>
+            {cards.length > 3 && <button className="ml-auto" onClick={() => setExpanded(!expanded)}>{expanded ? l('Свернуть','Collapse','Згарнуць') : t.dashboard.projectsSection + ' · ' + cards.length}</button>}
+            {writable && <button className={cards.length > 3 ? '' : 'ml-auto'} title={t.dashboard.newProject} onClick={() => setShowCreate(true)}><Plus size={16}/><span className="hidden sm:inline">{t.dashboard.newProject}</span></button>}
           </div>
+          <div className="home-cards">
+            {cards.slice(0, expanded ? cards.length : 3).map(({project:p,page,date},i) =>
+              <Link key={p.id} className="home-box home-card" to={page ? '/pages/' + page.id : '/projects/' + p.id}>
+                <div className={'home-cover c' + i%3}>{renderIcon(p.icon || 'lucide:FolderKanban',32,'text-white','FolderKanban')}</div>
+                <div className="home-copy"><div className="home-line"><h3 className="truncate">{stripLeadingEmoji(p.name)}</h3><ArrowUpRight className="ml-auto" size={16}/></div>
+                  <p className="truncate">{page?.title || t.dashboard.tasks + ' · ' + (statsMap.get(p.id)?.totalTasks ?? 0)}</p>
+                  <small>{date && timeAgo(date)}</small></div>
+              </Link>)}
+          </div>
+          <div className="home-grid">{layout.order.filter(id => !layout.hidden.includes(id) && (!viewer || !['resume','actions','memory'].includes(id)) && (id !== 'habits' || habits.length)).map(id => {
+            const Icon = icons[id]
+            return <section key={id} className="home-box home-panel"><h2><Icon size={18}/>{titles[id]}</h2>{panels[id]}</section>
+          })}</div>
+          {(toggleHabit.isError || generateReport.isError) && <p role="alert">{failure}</p>}
         </div>
       </div>
+      {editing && <Modal open title={settings} onClose={() => setEditing(false)}>
+        {layout.order.map((id,index) => <div key={id} className="flex items-center gap-2 py-2 text-sm">
+          <label className="flex items-center gap-2 flex-1"><input type="checkbox" checked={!layout.hidden.includes(id)}
+            onChange={e => save({...layout, hidden: e.target.checked ? layout.hidden.filter(b => b !== id) : [...layout.hidden,id]})}/>{titles[id]}</label>
+          <button className="btn-ghost" aria-label={titles[id] + ' ↑'} disabled={!index} onClick={() => move(index,-1)}><ArrowUp size={16}/></button>
+          <button className="btn-ghost" aria-label={titles[id] + ' ↓'} disabled={index === layout.order.length-1} onClick={() => move(index,1)}><ArrowDown size={16}/></button>
+        </div>)}
+        <button className="btn-primary mt-4" onClick={() => setEditing(false)}>{t.common.close}</button>
+      </Modal>}
+
 
       {showReport && weeklyReport && (
         <Modal open onClose={() => setShowReport(false)} title={t.dashboard.weeklyReport} className="max-w-2xl">
@@ -467,23 +400,6 @@ Write a short executive summary (3-5 sentences), highlight risks, and give 2-3 r
   )
 }
 
-function SectionTitle({ icon, label, count, urgent }: { icon: React.ReactNode; label: string; count?: number; urgent?: boolean }) {
-  return (
-    <div className="flex items-center gap-1.5 mb-1">
-      <span className="text-slate-500">{icon}</span>
-      <span className={cn('text-xs font-semibold uppercase tracking-wider', urgent ? 'text-red-400' : 'text-slate-400')}>
-        {label}
-      </span>
-      {count !== undefined && count > 0 && (
-        <span className={cn('text-[10px] px-1.5 py-0.5 rounded-full font-bold', urgent ? 'bg-red-900/50 text-red-400' : 'bg-slate-800 text-slate-400')}>
-          {count}
-        </span>
-      )}
-    </div>
-  )
-}
-
-/** Карточка первого шага: либо ведёт по ссылке, либо открывает модалку. */
 function FirstRunCard({ icon, title, desc, to, onClick }: {
   icon: React.ReactNode; title: string; desc: string; to?: string; onClick?: () => void
 }) {
@@ -503,10 +419,6 @@ function FirstRunCard({ icon, title, desc, to, onClick }: {
     : <button onClick={onClick} className={cls}>{inner}</button>
 }
 
-function EmptyState({ label }: { label: string }) {
-  return <p className="text-xs text-slate-600 px-3 py-2">{label}</p>
-}
-
 function ReportMarkdown({ text }: { text: string }) {
   const lines = text.split('\n')
   return (
@@ -523,40 +435,3 @@ function ReportMarkdown({ text }: { text: string }) {
     </div>
   )
 }
-
-function StatCard({ icon, label, value, urgent, to }: { icon: React.ReactNode; label: string; value: number; urgent?: boolean; to?: string }) {
-  const cls = cn('flex items-center gap-3 p-4 bg-surface-900 border rounded-xl transition-colors', urgent && value > 0 ? 'border-red-900/60' : 'border-slate-800', to && 'hover:border-slate-600')
-  const inner = (
-    <>
-      <div className={cn(urgent && value > 0 ? 'text-red-400' : 'text-primary-500')}>{icon}</div>
-      <div>
-        <p className={cn('text-xl font-bold', urgent && value > 0 ? 'text-red-400' : 'text-slate-100')}>{value}</p>
-        <p className="text-xs text-slate-500">{label}</p>
-      </div>
-    </>
-  )
-  return to ? <Link to={to} className={cls}>{inner}</Link> : <div className={cls}>{inner}</div>
-}
-
-function TaskRow({ task, overdue }: { task: { id: string; title: string; dueDate: string; priority: string; status: string; projectId: string }; overdue?: boolean }) {
-  const { language } = useLanguageStore()
-  const intl = getIntlLocale(language)
-  const priorityCfg = PRIORITY_CONFIG[task.priority as TaskPriority]
-  return (
-    <Link
-      to={`/projects/${task.projectId}/tasks?taskId=${task.id}`}
-      className="flex items-center gap-2.5 px-3 py-1.5 rounded-lg hover:bg-surface-800 transition-colors group"
-    >
-      <span className={cn('w-1.5 h-1.5 rounded-full flex-shrink-0', overdue ? 'bg-red-400' : priorityCfg?.bg ?? 'bg-slate-600')}
-        style={!overdue ? { backgroundColor: undefined } : undefined}
-      />
-      <span className="flex-1 text-sm text-slate-300 truncate group-hover:text-slate-100">{stripLeadingEmoji(task.title)}</span>
-      {task.dueDate && (
-        <span className={cn('text-xs flex-shrink-0', overdue ? 'text-red-400' : 'text-slate-600')}>
-          {new Date(task.dueDate).toLocaleDateString(intl, { day: 'numeric', month: 'short' })}
-        </span>
-      )}
-    </Link>
-  )
-}
-

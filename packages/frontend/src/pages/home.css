@@ -1,0 +1,89 @@
+.home-scroll {
+  container-type: inline-size;
+  background: radial-gradient(ellipse 670px 330px at 50% 0, rgb(var(--color-primary-500) / .09), transparent), var(--bg-app);
+  color: var(--text-primary);
+  --accent: rgb(var(--color-primary-500));
+  --quiet: color-mix(in srgb, var(--text-primary) 64%, var(--bg-surface));
+  --tint: rgb(var(--color-primary-500) / .1);
+}
+.sx-home {width:min(1020px,92%);margin:auto;padding:38px 0 104px;font-size:14px}
+.sx-home :is(h1,h2,h3,strong) {color:var(--text-heading);font-weight:650;letter-spacing:-.02em}
+.sx-home h2,.sx-home h3 {font-size:17px}
+.sx-home :is(p,small) {color:var(--quiet);font-size:13px}
+.sx-home small {font-size:12px;white-space:nowrap}
+.sx-home svg {flex-shrink:0}
+.sx-home button {display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer}
+.sx-home button:disabled {opacity:.55;cursor:default}
+.sx-home a:hover,.sx-home button:enabled:hover {color:var(--accent)}
+.home-hero {text-align:center;color:var(--quiet);white-space:pre-wrap}
+.home-hero div:first-letter {text-transform:uppercase}
+.home-hero h1 {font-size:clamp(26px,4cqw,38px);letter-spacing:-.04em;margin:4px 0;overflow-wrap:anywhere}
+.home-box {min-width:0;border-radius:18px;background:var(--bg-surface);border:1px solid var(--border-default);box-shadow:0 3px 10px #20174905}
+.home-ask {max-width:840px;margin:24px auto 34px;padding:17px 18px 13px;border-color:rgb(var(--color-primary-500) / .34);box-shadow:0 5px 22px #5942ae0d}
+.home-ask:focus-within {border-color:var(--accent)}
+.home-ask textarea {display:block;width:100%;background:transparent;border:none;outline:none;resize:vertical;min-height:54px;font-size:16px;padding:0 2px}
+.home-ask textarea::placeholder {color:var(--quiet)}
+.home-line,.home-row,.home-panel h2,.home-scope {display:flex;align-items:center;gap:10px}
+.home-scope {font-size:12px;padding:7px 10px;color:var(--quiet);border:1px solid var(--border-default);border-radius:10px;min-width:0;gap:6px}
+.home-scope select {background:transparent;max-width:200px;min-width:0;cursor:pointer}
+.home-scope option {background:var(--bg-surface);color:var(--text-primary)}
+.home-scope[aria-pressed=true],.home-action {color:var(--accent);background:var(--tint)}
+.sx-home .home-send {width:36px;height:36px;border-radius:12px;background:rgb(var(--color-primary-600));color:white;flex-shrink:0}
+.sx-home .home-send:enabled:hover {color:white;filter:brightness(1.15)}
+.home-heading {margin:0 0 13px;font-size:13px;color:var(--quiet)}
+.home-cards,.home-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.home-card {overflow:hidden;transition:box-shadow .18s,border-color .18s}
+.home-card:hover {border-color:var(--accent);box-shadow:0 5px 14px #44339919}
+.home-copy {padding:13px 17px 15px}
+.home-copy p {margin:3px 0 8px}
+.home-cover {height:84px;position:relative;overflow:hidden;background:linear-gradient(120deg,#302574,#8667f8 70%,#c8a9ff);color:white;padding:18px;display:flex;align-items:center}
+.home-cover svg {stroke-width:1.5}
+.home-cover:after {content:"";position:absolute;width:76%;height:180px;right:-25px;top:12px;transform:rotate(-32deg);border-radius:45%;background:repeating-radial-gradient(ellipse at center,transparent 0 6px,#ffffff65 7px 8px)}
+.home-cover.c1 {background:linear-gradient(115deg,#0a4955,#158f9b,#89ded0)}
+.home-cover.c1:after {transform:rotate(30deg);border-radius:0;background:repeating-linear-gradient(90deg,#ffffff45 0 2px,transparent 2px 13px),repeating-linear-gradient(0deg,#ffffff45 0 2px,transparent 2px 13px)}
+.home-cover.c2 {background:linear-gradient(120deg,#a04635,#e3895c,#ffc98c)}
+.home-cover.c2:after {border-radius:50%;background:#fff3;box-shadow:0 -20px #fff2,0 -40px #fff2;top:43px}
+.home-grid {grid-template-columns:minmax(0,1.28fr) minmax(0,1fr);margin-top:24px;align-items:start}
+.home-panel {padding:20px 22px;overflow-wrap:anywhere}
+.home-panel h2 {margin-bottom:14px}
+.home-panel h2 svg,.home-row>svg,.home-row button {color:var(--accent)}
+.home-panel p {margin:7px 0;line-height:1.6}
+.home-row {padding:10px 0;text-align:left;justify-content:space-between}
+.home-row+.home-row {border-top:1px solid var(--border-subtle)}
+.home-row button {padding:5px;margin:-5px}
+.home-action {padding:9px 13px;border-radius:10px;margin-top:10px;font-weight:550;font-size:13px}
+.home-dot {height:7px;width:7px;border-radius:50%;background:#1ab591;flex-shrink:0}
+.home-dot.error {background:#ed6565}
+.sx-home .home-late {color:#dc5757}
+.home-summary {display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:6px 18px;margin-top:10px}
+.home-summary span,.home-result {display:flex;align-items:center;gap:6px}
+.home-result {background:var(--tint);border-radius:10px;font-size:13px;padding:10px;gap:9px}
+.home-result button {font-weight:600;min-height:26px}
+.home-check {border:1px solid var(--accent);width:16px;height:16px;border-radius:5px}
+.home-panel button.home-row {justify-content:flex-start}
+.week-nav {font-size:12px;color:var(--quiet)}
+.week-nav button {min-height:28px}
+.home-week {display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin:8px 0}
+.home-week button {color:var(--quiet);border-radius:12px;flex-direction:column;padding:6px 0;font-size:12px;gap:2px}
+.home-week b {font-size:15px}
+.home-week button:hover,.home-week [aria-current] {background:var(--tint)}
+.home-week button[aria-pressed=true],.home-week button[aria-pressed=true]:enabled:hover {color:white;background:rgb(var(--color-primary-600))}
+.home-week i {width:4px;height:4px;border-radius:50%}
+.home-week .marked {background:currentColor}
+@container (max-width:740px) {
+  .sx-home {padding-top:24px}
+  .home-grid,.home-cards {grid-template-columns:minmax(0,1fr);gap:12px}
+  .home-card {display:grid;grid-template-columns:76px minmax(0,1fr)}
+  .home-copy {padding:10px 14px;min-width:0}
+  .home-copy p {margin:1px 0}
+  .home-cover {height:100%;justify-content:center}
+  .home-cover:after {opacity:.45}
+  .home-panel,.home-ask {padding:14px}
+  .home-ask {margin:18px auto 24px}
+  .home-ask .home-line {gap:5px}
+  .home-scope {padding:7px}
+  .home-scope select {max-width:31cqw}
+  .home-heading,.week-nav {gap:5px}
+  .sx-home h2,.sx-home h3 {font-size:15px}
+  .home-hero {font-size:12px}
+}

@@ -60,3 +60,7 @@ scripts/demo-video/final/
 # Landing media — не коммитим: одна перезаливка ролика = +5 МБ в историю навсегда.
 # Файлы живут локально и раскатываются на сервер скриптом scripts/sync-landing-videos.sh
 landing/videos/
+
+# Product installers are deployed separately; never keep binaries in Git.
+landing/downloads/
+__pycache__/

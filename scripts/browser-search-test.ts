@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 
 async function main() {
+  process.env.SEARCH_SERVICE_ENABLED = 'false'
   Object.assign(process.env, { NODE_ENV: 'test', DATABASE_URL: 'postgresql://test:test@localhost/test', MEILI_KEY: 'test', MINIO_PASSWORD: 'test', JWT_SECRET: 'test-with-at-least-thirty-two-characters', SEARCH_API: 'serper', SEARCH_API_KEY: 'private-serper-key', SEARXNG_URL: 'https://searx.invalid', BROWSER_SEARCH_TOKEN: 'private-browser-token' })
   const { config } = await import('../packages/backend/src/config/index.js')
   const { webSearch } = await import('../packages/backend/src/modules/ai/ai.service.js')

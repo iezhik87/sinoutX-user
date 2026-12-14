@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import vm from 'node:vm'
+import * as doctorCrypto from 'node:crypto'
 
 const source = await readFile(new URL('./search-doctor.mjs', import.meta.url), 'utf8')
 async function run(env, handler) {
@@ -10,10 +11,12 @@ async function run(env, handler) {
   const process = { env, exitCode: 0, stdout: { write: (s) => output.push(String(s)) } }
   const context = {
     URL, URLSearchParams, AbortSignal, process,
+    doctorCrypto,
     console: { log: (...s) => output.push(s.join(' ')) },
     fetch: async (url, init) => { calls.push({ url: String(url), init }); return handler(String(url), init) },
   }
-  await vm.runInNewContext(`(async () => { ${source}\n })()`, context)
+  // Inject the platform module into the isolated VM; provider calls stay mocked.
+  await vm.runInNewContext(`(async () => { ${source.replace("await import('node:crypto')", 'doctorCrypto')}\n })()`, context)
   return { output: output.join('\n'), code: process.exitCode, calls }
 }
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
@@ -102,3 +105,20 @@ assert.match(r.output, /элементов выдачи: 0/)
 assert.match(r.output, /сбоев загрузки: 2/)
 assert.match(r.output, /причина: browser_closed/)
 console.log('PASS empty-page diagnostics distinguish DOM, loading and browser failures')
+
+const serviceEnv = { SEARCH_DOCTOR_SERVICE_ONLY: '1', SEARCH_SERVICE_ENABLED: 'true', SEARCH_SERVICE_URL: 'http://search.test:8092', SEARCH_SERVICE_TOKEN: key, SEARCH_DOCTOR_QUERY: 'salary Belarus' }
+r = await run(serviceEnv, (url, init) => {
+  assert.equal(url, 'http://search.test:8092/search')
+  assert.equal(init.headers.Authorization, `Bearer ${key}`)
+  const payload = JSON.parse(init.body)
+  assert.equal(payload.language, 'all'); assert.equal(payload.ui_language, 'ru'); assert.equal(payload.read_pages, 1)
+  assert.match(payload.scope, /^[a-f0-9]{64}$/)
+  return json({ status: 'partial', count: 1, requestId: 'trace', queries: [key], attempts: [{ provider: 'serper', status: 'empty', variant: 0 }], results: [{ title: 'Source', url: 'https://example.org', readStatus: 'blocked' }] })
+})
+assert.equal(r.calls.length, 1); assert.equal(r.code, 0); assert.match(r.output, /SinoutX Search: partial/)
+assert.ok(!r.output.includes(key))
+r = await run(serviceEnv, () => json({ status: 'empty', results: [] }))
+assert.equal(r.code, 1)
+r = await run({ ...serviceEnv, SEARCH_SERVICE_ENABLED: 'false' }, () => { throw new Error('Must not call an off service') })
+assert.equal(r.calls.length, 0)
+console.log('PASS service-only diagnostic uses one private call, preserves locale, shows status/read failures and never prints tokens')

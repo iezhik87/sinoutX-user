@@ -1,13 +1,17 @@
+import { reviseMemory } from './memoryVersions.js'
+import { memoryIssues } from './memoryQuality.js'
 import type { FastifyInstance } from 'fastify'
-import type { PrismaClient } from '@prisma/client'
+import { agentMemoryStore } from '../../lib/modules/service.js'
+import { maskRecord } from '../../lib/recordSecrets.js'
+import { Prisma, type PrismaClient } from '@prisma/client'
 import { z } from 'zod'
 import { createHmac } from 'crypto'
-import { getUserAISettings, saveAISettings, AI_DEFAULTS, completeOnce, embeddingsCfgFromParts, type AIProvider } from './ai.service.js'
-import { embed } from '../../lib/embeddings.js'
+import { getEmbeddingsConfig, getUserAISettings, saveAISettings, AI_DEFAULTS, completeOnce, embeddingsCfgFromParts, type AIProvider } from './ai.service.js'
+import { embed, indexRecord } from '../../lib/embeddings.js'
 import { listVisionModels, runExtraction } from '../../lib/modules/vision.js'
 import { listEmbeddingModels } from '../../lib/modelCatalog.js'
 import { config } from '../../config/index.js'
-import { getManagedAi, getManagedKey, getManagedVision, getManagedImage, getManagedEmbeddings, managedSummary } from '../../lib/managed.js'
+import { getManagedAi, getManagedKey, getManagedVision, getManagedImage, getManagedEmbeddings, managedSummary, WORKER_SLOTS } from '../../lib/managed.js'
 import { getCustomTools, saveCustomTools, maskCustomTool, executeCustomTool, SKILL_BUILDER_SYSTEM, buildAssemblyUserMessage, parseAssembled, type CustomTool } from './ai.customtools.js'
 import { TOOL_CATALOG } from './ai.tools.js'
 import { denyIfNotMember, denyIfNotAdmin } from '../../lib/requireAccess.js'
@@ -287,7 +291,7 @@ export async function aiSettingsRoutes(app: FastifyInstance, prisma: PrismaClien
       apiKey:   z.string().optional(),
       baseUrl:  z.string().optional(),
       model:    z.string().optional(),
-      slot:     z.enum(['ai', 'vision', 'code', 'codeLight', 'codeStrong', 'codeRouter']).optional(),
+      slot:     z.enum(['ai', 'vision', 'code', 'codeLight', 'codeStrong', 'codeRouter', ...Object.values(WORKER_SLOTS)]).optional(),
     }).parse(req.body)
 
     const { provider, baseUrl, model } = body
@@ -306,7 +310,7 @@ export async function aiSettingsRoutes(app: FastifyInstance, prisma: PrismaClien
     // model forces re-pasting a working key just to see the model list again.
     if (!workspaceId && !apiKey && body.slot) {
       if (req.authUser?.role !== 'OWNER' && req.authUser?.role !== 'ADMIN') return reply.status(403).send({ error: 'Admin access required' })
-      if (body.slot === 'code' || body.slot === 'codeLight' || body.slot === 'codeStrong' || body.slot === 'codeRouter') {
+      if (body.slot !== 'ai' && body.slot !== 'vision') {
         apiKey = getManagedKey(body.slot, provider)
       } else {
         const managed = body.slot === 'vision' ? getManagedVision() : getManagedAi()
@@ -850,16 +854,216 @@ export async function aiSettingsRoutes(app: FastifyInstance, prisma: PrismaClien
     }
   })
 
-  // POST /ai/memory/clear — wipe the assistant's long-term memory (the Memory
-  // module records in the user's Personal space). Structure stays; records go.
+  // Only the authenticated owner's personal space. Never trust a workspace
+  // or collection id supplied by a client for this view.
+  app.get('/ai/memory', async (req, reply) => {
+    const { kind, q, offset } = z.object({
+      kind: z.enum(['core','facts','entities','episodes','code','review']).default('facts'),
+      q: z.string().trim().max(200).default(''),
+      offset: z.coerce.number().int().min(0).default(0),
+    }).parse(req.query)
+    const wsId = await getPersonalWorkspaceId(prisma, req.authUser!.id)
+    if (!wsId) return reply.status(404).send({ error: 'Personal space not found' })
+    if (await denyIfNotAdmin(prisma, wsId, req.authUser!.id, reply)) return
+    const store = await agentMemoryStore(prisma, wsId)
+    const ids = Object.fromEntries((store?.collections ?? []).map(c => [c.key, c.id]))
+    if (kind === 'review') {
+      const rows = await prisma.$queryRaw<Array<{ id: string; data: Prisma.JsonValue; updatedAt: Date }>>`
+        SELECT id, data, updated_at AS "updatedAt" FROM collection_records
+        WHERE collection_id IN (${ids.core ?? null}, ${ids.facts ?? null})
+          AND COALESCE(data->>'_superseded','') = ''
+          AND COALESCE(data->>'topic','') NOT LIKE 'code:%'
+        ORDER BY updated_at DESC, id DESC`
+      const issues = memoryIssues(rows)
+      const selected = rows.filter(r => issues.has(r.id))
+      // Keep the entire group in search results when one version matches.
+      const matches = (r: typeof rows[number]) => JSON.stringify(maskRecord(r).data).toLowerCase().includes(q.toLowerCase())
+      const groups = new Set(q ? selected.filter(matches).map(r => issues.get(r.id)!.group) : [])
+      const items = selected.filter(r => !q || (issues.get(r.id)!.group ? groups.has(issues.get(r.id)!.group) : matches(r)))
+        .map(r => ({ ...maskRecord(r), ...issues.get(r.id)! }))
+        .sort((a,b) => a.issue.localeCompare(b.issue) || a.group.localeCompare(b.group))
+      return { items: items.slice(offset,offset+40).map(({group, ...item}) => item), more: items.length > offset+40 }
+    }
+    const tab = kind === 'code' ? 'facts' : kind
+    if (!ids[tab]) return { items: [], more: false }
+    const rows = await prisma.$queryRaw<Array<{ id: string; data: Prisma.JsonValue; updatedAt: Date }>>`
+      SELECT id, data, updated_at AS "updatedAt" FROM collection_records
+      WHERE collection_id = ${ids[tab]}
+        AND COALESCE(data->>'_superseded','') = ''
+        AND (COALESCE(data->>'topic','') LIKE 'code:%') = ${kind === 'code'}
+        AND strpos(lower(data::text),lower(${q})) > 0
+      ORDER BY CASE WHEN ${kind === 'core'} AND data->>'pinned' IN ('true','yes') THEN 0 ELSE 1 END,
+        updated_at DESC, id DESC LIMIT 41 OFFSET ${offset}`
+    return { items: rows.slice(0,40).map(maskRecord), more: rows.length > 40 }
+  })
+
+  app.post('/ai/memory', async (req, reply) => {
+    const { text, key, pinned } = z.object({
+      text: z.string().trim().min(1).max(4000),
+      key: z.string().trim().min(1).max(100).optional(), pinned: z.boolean().default(true),
+    }).parse(req.body)
+    const wsId = await getPersonalWorkspaceId(prisma, req.authUser!.id)
+    if (!wsId) return reply.status(404).send({ error: 'Personal space not found' })
+    if (await denyIfNotAdmin(prisma, wsId, req.authUser!.id, reply)) return
+    const store = await agentMemoryStore(prisma, wsId, true)
+    const collectionId = store?.collections.find(c => c.key === (key ? 'core' : 'facts'))?.id
+    if (!collectionId) return reply.status(503).send({ error: 'Memory unavailable' })
+    const saved = await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM collections WHERE id = ${collectionId} FOR UPDATE`
+      const [existing] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM collection_records WHERE collection_id = ${collectionId}
+        AND lower(trim(data->>${key ? 'key' : 'text'}::text)) = lower(${key ?? text}) AND COALESCE(data->>'_superseded','') = ''
+        AND COALESCE(data->>'topic','') NOT LIKE 'code:%' LIMIT 1`
+      if (existing) return null
+      return tx.collectionRecord.create({ data: { collectionId, createdBy: req.authUser!.id,
+        data: key ? { key, content: text, pinned: pinned ? 'yes' : 'no' }
+          : { text, source: 'user', importance: 'medium', date: new Date().toISOString() } } })
+    })
+    if (saved) void getEmbeddingsConfig(wsId, prisma).then(cfg => cfg && indexRecord(prisma, saved, wsId, cfg)).catch(() => {})
+    return { duplicate: !saved }
+  })
+
+  app.post('/ai/memory/revise', async (req, reply) => {
+    const { kind, entries, text, pinned } = z.object({
+      kind: z.enum(['facts','core','entities']),
+      entries: z.array(z.object({ id: z.string().min(1).max(100), updatedAt: z.string().datetime() })).min(1).max(40),
+      text: z.string().trim().min(1).max(16000), pinned: z.boolean().optional(),
+    }).parse(req.body)
+    if (entries.length > 1 && kind !== 'facts') return reply.status(400).send({ error: 'Only facts can be merged' })
+    const wsId = await getPersonalWorkspaceId(prisma, req.authUser!.id)
+    if (!wsId) return reply.status(404).send({ error: 'Personal space not found' })
+    if (await denyIfNotAdmin(prisma, wsId, req.authUser!.id, reply)) return
+    const store = await agentMemoryStore(prisma, wsId)
+    const collectionId = store?.collections.find(c => c.key === kind)?.id
+    if (!collectionId) return reply.status(404).send({ error: 'Memory unavailable' })
+    const field = kind === 'core' ? 'content' : kind === 'entities' ? 'attributes' : 'text'
+    const saved = await reviseMemory(prisma, collectionId, entries, text, field, pinned)
+    if (!saved) return reply.status(409).send({ error: 'Selection changed' })
+    void getEmbeddingsConfig(wsId, prisma).then(cfg => cfg && indexRecord(prisma, saved, wsId, cfg)).catch(() => {})
+    return { id: saved.id }
+  })
+
+  app.get('/ai/memory/history', async (req, reply) => {
+    const { id, offset, code } = z.object({
+      code: z.literal('1').optional(),
+      id: z.string().min(1).max(100), offset: z.coerce.number().int().min(0).default(0),
+    }).parse(req.query)
+    const wsId = await getPersonalWorkspaceId(prisma, req.authUser!.id)
+    if (!wsId) return reply.status(404).send({ error: 'Personal space not found' })
+    if (await denyIfNotAdmin(prisma, wsId, req.authUser!.id, reply)) return
+    const store = await agentMemoryStore(prisma, wsId)
+    const ids = store?.collections.filter(c => ['core','facts','entities'].includes(c.key)).map(c => c.id)
+    const row = ids?.length && await prisma.collectionRecord.findFirst({
+      where: { id, collectionId: { in: ids } },
+      select: { data: true, revisions: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 21, skip: offset } },
+    })
+    const data = row && row.data as Prisma.JsonObject
+    if (!row || !data || data._superseded || String(data.topic).startsWith('code:') !== !!code) {
+      return reply.status(404).send({ error: 'Memory unavailable' })
+    }
+    return { items: row.revisions.slice(0,20), more: row.revisions.length > 20 }
+  })
+
+  app.post('/ai/memory/code/restore', async (req,reply) => {
+    const {id,updatedAt,revisionId} = z.object({
+      id:z.string().min(1).max(100), updatedAt:z.string().datetime(), revisionId:z.string().min(1).max(100),
+    }).parse(req.body)
+    const wsId = await getPersonalWorkspaceId(prisma,req.authUser!.id)
+    if (!wsId) return reply.status(404).send({error:'Personal space not found'})
+    if (await denyIfNotAdmin(prisma,wsId,req.authUser!.id,reply)) return
+    const store = await agentMemoryStore(prisma,wsId)
+    const collectionId = store?.collections.find(c=>c.key==='facts')?.id
+    if (!collectionId) return reply.status(404).send({error:'Memory unavailable'})
+    const restored = await prisma.$transaction(async tx=>{
+      await tx.$queryRaw`SELECT id FROM collections WHERE id = ${collectionId} FOR UPDATE`
+      const [record] = await tx.$queryRaw<{data:Prisma.JsonObject;updatedAt:Date}[]>`
+        SELECT data,updated_at AS "updatedAt" FROM collection_records WHERE collection_id=${collectionId}
+        AND id=${id} AND data->>'topic' LIKE 'code:%' AND COALESCE(data->>'_superseded','')='' FOR UPDATE`
+      if (!record || record.updatedAt.toISOString()!==updatedAt || typeof record.data.text!=='string') return false
+      const revision = await tx.memoryRevision.findFirst({where:{id:revisionId,recordId:id,action:'code'}})
+      if (!revision) return false
+      await tx.memoryRevision.create({data:{recordId:id,action:'code',text:record.data.text}})
+      await tx.collectionRecord.update({where:{id},data:{data:{...record.data,text:revision.text,date:new Date().toISOString()}}})
+      await tx.recordEmbedding.deleteMany({where:{recordId:id}})
+      return true
+    })
+    if (!restored) return reply.status(409).send({error:'Selection changed'})
+    return {ok:true}
+  })
+
+  // Copy selected Code entries, keeping the originals. The target is a
+  // namespace in this same owner's storage, never a remote workspace or path.
+  app.post('/ai/memory/code/copy', async (req, reply) => {
+    const { topic, entries } = z.object({
+      topic: z.string().trim().max(512).regex(/^code:[^/\\\r\n]+@[a-f0-9]{16}$/),
+      entries: z.array(z.object({
+        id: z.string().min(1).max(100), updatedAt: z.string().datetime(),
+        title: z.string().trim().min(1).max(500),
+      })).min(1).max(40),
+    }).parse(req.body)
+    const wsId = await getPersonalWorkspaceId(prisma, req.authUser!.id)
+    if (!wsId) return reply.status(404).send({ error: 'Personal space not found' })
+    if (await denyIfNotAdmin(prisma, wsId, req.authUser!.id, reply)) return
+    const store = await agentMemoryStore(prisma, wsId)
+    const collectionId = store?.collections.find(c => c.key === 'facts')?.id
+    if (!collectionId) return reply.status(404).send({ error: 'Memory unavailable' })
+    const result = await prisma.$transaction(async tx => {
+      // Same lock as MCP writes. Check the whole selection before creating any copies.
+      await tx.$queryRaw`SELECT id FROM collections WHERE id = ${collectionId} FOR UPDATE`
+      const sources = await tx.$queryRaw<Array<{ id: string; updatedAt: Date; data: Prisma.JsonObject }>>`
+        SELECT id, updated_at AS "updatedAt", data FROM collection_records
+        WHERE collection_id = ${collectionId} AND id IN (${Prisma.join(entries.map(e => e.id))})
+          AND data->>'topic' LIKE 'code:%' AND COALESCE(data->>'_superseded','') = ''
+        ORDER BY updated_at DESC, id FOR UPDATE`
+      if (sources.length !== entries.length) return null
+      const notes = []
+      for (const source of sources) {
+        const entry = entries.find(e => e.id === source.id)!
+        const old = String(source.data.topic)
+        const text = source.data.text
+        if (old === topic || typeof text !== 'string' || source.updatedAt.getTime() !== Date.parse(entry.updatedAt)) return null
+        const prefix = '[SinoutX Code · проект ' + old.slice(5) + ']'
+        const body = (text.startsWith(prefix) ? text.slice(prefix.length) : text).trim()
+        if (!body) return null
+        const oldTitle = String(source.data.memoryTitle || body.split(/ — |: |\n/)[0]).trim()
+        const renamed = oldTitle === entry.title ? body
+          : body.startsWith(oldTitle + ': ') || body.startsWith(oldTitle + ' — ')
+            ? entry.title + body.slice(oldTitle.length) : entry.title + ': ' + body
+        notes.push({ memoryType: String(source.data.memoryType || 'project'), sourceId: source.id, title: entry.title, text: '[SinoutX Code · проект ' + topic.slice(5) + '] ' + renamed })
+      }
+      let copied = 0
+      const skipped: string[] = []
+      for (const note of notes) {
+        const [existing] = await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM collection_records WHERE collection_id = ${collectionId}
+          AND data->>'topic' = ${topic} AND (
+            lower(trim(data->>'memoryTitle')) = lower(${note.title})
+            OR data->>'copiedFrom' = ${note.sourceId} OR data->>'text' = ${note.text}
+          ) LIMIT 1`
+        if (existing) { skipped.push(note.title); continue }
+        await tx.collectionRecord.create({ data: { collectionId, createdBy: req.authUser!.id, data: {
+          text: note.text, topic, memoryTitle: note.title, memoryType: note.memoryType, copiedFrom: note.sourceId, date: new Date().toISOString(),
+        } } })
+        copied++
+      }
+      return { copied, skipped }
+    })
+    if (!result) return reply.status(409).send({ error: 'Invalid or changed selection. Refresh before copying.' })
+    return result
+  })
+
+  // Clearing personal facts must not erase Code's separate project notes.
   app.post('/ai/memory/clear', async (req, reply) => {
     const wsId = await getPersonalWorkspaceId(prisma, req.authUser!.id)
     if (!wsId) return reply.send({ cleared: 0 })
-    const proj = await prisma.project.findFirst({ where: { workspaceId: wsId, isModule: true, moduleId: 'memory' }, select: { id: true } })
-    if (!proj) return reply.send({ cleared: 0 })
-    const cols = await prisma.collection.findMany({ where: { projectId: proj.id }, select: { id: true } })
-    const res = await prisma.collectionRecord.deleteMany({ where: { collectionId: { in: cols.map((c) => c.id) } } })
+    if (await denyIfNotAdmin(prisma, wsId, req.authUser!.id, reply)) return
+    const store = await agentMemoryStore(prisma, wsId)
+    if (!store) return { cleared: 0 }
+    const count = await prisma.$executeRaw`
+      DELETE FROM collection_records r USING collections c
+      WHERE r.collection_id = c.id AND c.project_id = ${store.id}
+        AND c.key IN ('facts','entities','episodes','core') AND COALESCE(r.data->>'topic','') NOT LIKE 'code:%'`
     await writeAuditLog(prisma, { action: 'ai_settings.updated', workspaceId: wsId, userId: req.authUser!.id, ip: req.ip })
-    return reply.send({ cleared: res.count })
+    return reply.send({ cleared: count })
   })
 }

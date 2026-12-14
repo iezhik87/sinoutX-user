@@ -2,14 +2,14 @@ import { FastifyInstance } from 'fastify'
 import { PrismaClient } from '@prisma/client'
 import { z } from 'zod'
 import { randomUUID, createHmac } from 'crypto'
-import { streamChat, getAISettings, saveAISettings, appendConversationToMemory, registerMediaGenerators, type ChatContext } from './ai.service.js'
+import { streamChat, getAISettings, saveAISettings, registerMediaGenerators, type ChatContext } from './ai.service.js'
 import { getManagedImage } from '../../lib/managed.js'
 import { canUseManaged } from '../../lib/managedAccess.js'
 import { costOfImage } from '../../lib/pricing.js'
 import { recordUsage } from '../../lib/usage.js'
 import { uploadFile } from '../../lib/storage.js'
 import { config } from '../../config/index.js'
-import { denyIfNotMember, getProjectWorkspaceId } from '../../lib/requireAccess.js'
+import { denyIfNotMember, denyIfNoProjectAccess, getProjectWorkspaceId } from '../../lib/requireAccess.js'
 
 // Sniff the magic bytes so we never store/serve a provider's HTML/JSON error as
 // if it were an image (which the browser renders as a broken <img>).
@@ -577,9 +577,11 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
     const context = (body.context ?? {}) as ChatContext
     // Inject the authenticated user (server-side) for user-scoped tools (journal).
     context.userId = req.authUser!.id
+    context.authWorkspaceScope = req.authWorkspaceScope
 
     // Check workspace membership before hijacking
     if (context.workspaceId && await denyIfNotMember(prisma, context.workspaceId, req.authUser!.id, reply)) return
+    if (context.projectId && await denyIfNoProjectAccess(prisma, context.projectId, req.authUser!.id, reply)) return
 
     // Set SSE headers before any response
     reply.hijack()
@@ -591,32 +593,15 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
       'X-Accel-Buffering': 'no',
     })
 
-    const lastUserMessage = [...body.messages].reverse().find((m) => m.role === 'user')?.content ?? ''
-    let aiResponseText = ''
-    const toolsUsed: string[] = []
-
+    // Chat history is persisted by the conversation API. Project memory only
+    // receives explicit, durable notes via update_project_memory.
     try {
-      const generator = streamChat(body.messages, context, prisma)
-      for await (const chunk of generator) {
-        raw.write(chunk)
-        try {
-          const line = chunk.replace(/^data: /, '').trim()
-          if (line) {
-            const parsed = JSON.parse(line) as { type?: string; text?: string; tool?: string }
-            if (parsed.type === 'text' && parsed.text) aiResponseText += parsed.text
-            if (parsed.type === 'tool_done' && parsed.tool) toolsUsed.push(parsed.tool)
-          }
-        } catch { /* ignore */ }
-      }
+      for await (const chunk of streamChat(body.messages, context, prisma, req.authVia === 'jwt')) raw.write(chunk)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       raw.write(`data: ${JSON.stringify({ type: 'error', text: msg })}\n\n`)
     } finally {
       raw.end()
-      // Save to project memory — always when there was any AI activity
-      if (context.projectId && lastUserMessage && (aiResponseText || toolsUsed.length > 0)) {
-        appendConversationToMemory(context.projectId, lastUserMessage, aiResponseText, toolsUsed, prisma).catch(() => null)
-      }
     }
   })
 

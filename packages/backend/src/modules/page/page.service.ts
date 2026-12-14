@@ -155,7 +155,17 @@ export class PageService {
       : { disconnect: true }
     if (data.position !== undefined) updateData.position = data.position
 
-    return this.prisma.page.update({ where: { id }, data: updateData })
+    if (!data.expectedUpdatedAt) return this.prisma.page.update({ where: { id }, data: updateData })
+    try {
+      return await this.prisma.page.update({
+        where: { id, isDeleted: false, updatedAt: new Date(data.expectedUpdatedAt) }, data: updateData,
+      })
+    } catch (err) {
+      if ((err as { code?: string }).code === 'P2025') {
+        throw Object.assign(new Error('Document changed. Reload before saving.'), { statusCode: 409 })
+      }
+      throw err
+    }
   }
 
   private async _saveVersion(pageId: string, title: string, content: unknown, savedBy?: string) {

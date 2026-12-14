@@ -21,7 +21,12 @@ export async function taskRoutes(fastify: FastifyInstance, prisma: PrismaClient)
     if (query.projectId) {
       if (await denyIfNoProjectAccess(prisma, query.projectId, req.authUser!.id, reply)) return
     }
-    return reply.send(await service.list(query))
+    if (query.workspaceId && await denyIfNotMember(prisma, query.workspaceId, req.authUser!.id, reply, { allowViewer: true })) return
+    const projectAccess = query.projectId || query.workspaceId ? {} : {
+      OR: [{ workspace: { members: { some: { userId: req.authUser!.id } } } }, { members: { some: { userId: req.authUser!.id } } }],
+      ...(req.authWorkspaceScope?.length ? { workspaceId: { in: req.authWorkspaceScope } } : {}),
+    }
+    return reply.send(await service.list(query, projectAccess))
   })
 
   // GET /tasks/:id
@@ -62,27 +67,6 @@ export async function taskRoutes(fastify: FastifyInstance, prisma: PrismaClient)
 
     const data = updateTaskSchema.parse(req.body)
     const updated = await service.update(id, data)
-
-    const activities: { action: string; oldValue: string | null; newValue: string | null }[] = []
-    if (data.status !== undefined && data.status !== old.status)
-      activities.push({ action: 'status_changed', oldValue: old.status, newValue: data.status })
-    if (data.priority !== undefined && data.priority !== old.priority)
-      activities.push({ action: 'priority_changed', oldValue: old.priority, newValue: data.priority })
-    if (data.title !== undefined && data.title !== old.title)
-      activities.push({ action: 'title_changed', oldValue: old.title, newValue: data.title })
-    if (data.assignee !== undefined && data.assignee !== old.assignee)
-      activities.push({ action: 'assignee_changed', oldValue: old.assignee ?? null, newValue: data.assignee ?? null })
-    if (data.dueDate !== undefined) {
-      const oldDue = old.dueDate?.toISOString().split('T')[0] ?? null
-      const newDue = data.dueDate ? new Date(data.dueDate).toISOString().split('T')[0] : null
-      if (oldDue !== newDue)
-        activities.push({ action: 'due_date_changed', oldValue: oldDue, newValue: newDue })
-    }
-    if (activities.length > 0) {
-      await prisma.taskActivity.createMany({
-        data: activities.map((a) => ({ taskId: id, ...a })),
-      })
-    }
 
     // Apply automation rules (fire-and-forget — don't block response)
     const automationChanges: Record<string, unknown> = {}

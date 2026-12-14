@@ -46,6 +46,7 @@ COLLAB_CHANGED=false
 COMPOSE_CHANGED=false
 SEARXNG_CHANGED=false
 BROWSER_SEARCH_CHANGED=false
+SEARCH_SERVICE_CHANGED=false
 
 echo "$CHANGED" | grep -q "^packages/backend/" && BACKEND_CHANGED=true
 echo "$CHANGED" | grep -q "^packages/frontend/" && FRONTEND_CHANGED=true
@@ -57,6 +58,7 @@ echo "$CHANGED" | grep -qE "^docker-compose\.yml|^nginx/" && COMPOSE_CHANGED=tru
 # уходил, оставив поиск на старом конфиге.
 echo "$CHANGED" | grep -q "^searxng/" && SEARXNG_CHANGED=true
 echo "$CHANGED" | grep -q "^search-browser/" && BROWSER_SEARCH_CHANGED=true
+echo "$CHANGED" | grep -q "^search-service/" && SEARCH_SERVICE_CHANGED=true
 # Корневые package.json / package-lock.json общие для всех пакетов (workspaces).
 # Обновление зависимостей меняло только lock-файл, скрипт говорил «изменений нет»
 # и оставлял в контейнерах старые версии библиотек, в том числе с уязвимостями.
@@ -68,9 +70,20 @@ if echo "$CHANGED" | grep -qE "^package(-lock)?\.json$"; then
   COLLAB_CHANGED=true
 fi
 
-if [ "$BACKEND_CHANGED" = false ] && [ "$FRONTEND_CHANGED" = false ] && [ "$MCP_CHANGED" = false ] && [ "$COLLAB_CHANGED" = false ] && [ "$COMPOSE_CHANGED" = false ] && [ "$SEARXNG_CHANGED" = false ] && [ "$BROWSER_SEARCH_CHANGED" = false ]; then
+if [ "$BACKEND_CHANGED" = false ] && [ "$FRONTEND_CHANGED" = false ] && [ "$MCP_CHANGED" = false ] && [ "$COLLAB_CHANGED" = false ] && [ "$COMPOSE_CHANGED" = false ] && [ "$SEARXNG_CHANGED" = false ] && [ "$BROWSER_SEARCH_CHANGED" = false ] && [ "$SEARCH_SERVICE_CHANGED" = false ]; then
   echo "==> No relevant changes detected. Done."
   exit 0
+fi
+
+if [ "$SEARCH_SERVICE_CHANGED" = true ] || [ "$COMPOSE_CHANGED" = true ]; then
+  SEARCH_SERVICE_ACTIVE="$(docker compose config --format json | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["services"]["backend"].get("environment", {}).get("SEARCH_SERVICE_ENABLED", "false")).lower())')"
+  if [ "$SEARCH_SERVICE_ACTIVE" = true ] || docker compose --profile search ps --status running --services | grep -qx 'search-service'; then
+    echo "==> SinoutX Search changed — rebuilding enabled service..."
+    docker compose --profile search build search-service
+    docker compose --profile search up -d --no-deps search-service
+  else
+    echo "==> SinoutX Search is not running — leaving it disabled."
+  fi
 fi
 
 if [ "$BROWSER_SEARCH_CHANGED" = true ]; then

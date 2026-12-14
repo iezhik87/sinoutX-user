@@ -86,6 +86,31 @@ CAPTCHAs or share login sessions. Its memory limit is 1 GB; allow extra RAM for
 it. Disable browser search by setting `BROWSER_SEARCH_MODE=off` in `.env` and
 recreating the backend; the container can be stopped separately.
 
+### Optional Search service
+
+Search works without this service. To use it, install Python 3 on the host,
+start the base stack, then run the following commands from the checkout.
+The diagnostic query may consume provider quota.
+
+```bash
+bash scripts/enable-search-service.sh on
+bash scripts/search-doctor.sh --service-only "Minsk weather"
+```
+
+The service keeps a persistent history in the Docker volume `search_logs`.
+It can include user IDs, queries, visited URLs and page excerpts. Treat the
+volume and its backups as private. The solo edition has no admin history UI.
+To return to the built-in search path, run `bash scripts/enable-search-service.sh off`.
+This leaves the history intact.
+
+## Agent memory and Code
+
+Open **Agent memory** to review facts, compare conflicting values and inspect
+earlier texts. Personal memory is separate from each project's decisions.
+For SinoutX Code, connect the client to this instance with your own API key
+and choose SinoutX as the memory location. Run `sinout memory id` inside the
+project folder to identify its notes. The Code client is installed separately.
+
 ## Updates and backups
 
 Back up the database and uploaded files before updating. Keep `.env` and the

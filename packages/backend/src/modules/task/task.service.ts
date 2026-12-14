@@ -1,6 +1,9 @@
 import { PrismaClient, Prisma } from '@prisma/client'
 import { CreateTaskInput, UpdateTaskInput, ListTasksQuery } from './task.schema.js'
 import { NotificationService } from '../notification/notification.service.js'
+import { CLOSED_TASK_STATUSES, shiftReminders, occurrenceAt, taskTimeZone } from '../../lib/planning.js'
+import { publish } from '../../lib/redis.js'
+import { advanceRecurringTask } from '../../lib/planning-recurring.js'
 
 const taskInclude = {
   tags: { include: { tag: true } },
@@ -18,14 +21,15 @@ export class TaskService {
     this.notifService = new NotificationService(prisma)
   }
 
-  async list(query: ListTasksQuery) {
+  async list(query: ListTasksQuery, projectAccess: Prisma.ProjectWhereInput = {}) {
     const where: Prisma.TaskWhereInput = { isDeleted: false }
 
     if (query.projectId) where.projectId = query.projectId
-    if (query.workspaceId) where.project = { workspaceId: query.workspaceId }
+    where.project = { AND: [projectAccess, ...(query.workspaceId ? [{ workspaceId: query.workspaceId }] : [])] }
     if (query.boardId) where.boardId = query.boardId
     if (query.boardColumnId !== undefined) where.boardColumnId = query.boardColumnId
     if (query.status) where.status = query.status
+    else if (query.includeClosed !== true) where.status = { notIn: CLOSED_TASK_STATUSES }
     if (query.priority) where.priority = query.priority
     if (query.assignee) where.assignee = query.assignee
     if (query.tagId) where.tags = { some: { tagId: query.tagId } }
@@ -61,6 +65,8 @@ export class TaskService {
 
   async create(data: CreateTaskInput) {
     const { tagIds, ...rest } = data
+    if (data.startDate && data.dueDate && new Date(data.startDate) > new Date(data.dueDate)) throw Object.assign(new Error('Deadline precedes start'), { statusCode: 400 })
+    if (data.isRecurring && (!data.recurrenceRule || !data.dueDate)) throw Object.assign(new Error('Recurring tasks require a deadline and rule'), { statusCode: 400 })
 
     const lastTask = await this.prisma.task.findFirst({
       where: {
@@ -79,6 +85,7 @@ export class TaskService {
         dueDate: rest.dueDate ? new Date(rest.dueDate) : null,
         startDate: rest.startDate ? new Date(rest.startDate) : null,
         reminderAt: rest.reminderAt.map((d) => new Date(d)),
+        recurrenceAnchorAt: rest.isRecurring ? (rest.dueDate ? new Date(rest.dueDate) : rest.startDate ? new Date(rest.startDate) : null) : null,
         position: (lastTask?.position ?? -1) + 1,
         tags: tagIds.length
           ? { create: tagIds.map((tagId) => ({ tagId })) }
@@ -100,13 +107,45 @@ export class TaskService {
       })
       .catch(() => null)
 
+    const project = await this.prisma.project.findUnique({ where: { id: task.projectId }, select: { workspaceId: true } })
+    if (project) void publish({ type: 'task.created', workspaceId: project.workspaceId, projectId: task.projectId, taskId: task.id }).catch(() => {})
     return task
   }
 
   async update(id: string, data: UpdateTaskInput) {
-    const { tagIds, ...rest } = data
+    const { task, nextDue } = await this.applyUpdate(id, data)
+    return nextDue ? { ...task, nextDue } : task
+  }
 
-    return this.prisma.$transaction(async (tx) => {
+  completeOpen(id: string, workspaceId: string) {
+    return this.applyUpdate(id, { status: 'DONE' }, workspaceId)
+  }
+
+  private async applyUpdate(id: string, data: UpdateTaskInput, completeInWorkspace?: string) {
+    const { tagIds, moveDays, moveMilliseconds, ...rest } = data
+    let nextDue: Date | null = null
+    let nextTaskId: string | undefined
+    const task = await this.prisma.$transaction(async (tx) => {
+      if (completeInWorkspace) {
+        const locked = await tx.$queryRaw<{ id: string }[]>`
+          SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id
+          WHERE t.id=${id} AND p.workspace_id=${completeInWorkspace} AND NOT t.is_deleted
+            AND t.status NOT IN ('DONE','CANCELLED') FOR UPDATE OF t`
+        if (!locked.length) throw Object.assign(new Error('Задача уже закрыта или недоступна'), { statusCode: 409 })
+      }
+      const old = await tx.task.findUniqueOrThrow({ where: { id } })
+      if (old.isDeleted) throw Object.assign(new Error('Task not found'), { statusCode: 404 })
+      const moving = moveDays !== undefined || moveMilliseconds !== undefined
+      if (moving && (rest.startDate !== undefined || rest.dueDate !== undefined)) throw Object.assign(new Error('Use a move or absolute dates'), { statusCode: 400 })
+      const move = (date: Date | null) => date ? new Date(occurrenceAt(date, 'daily', moveDays ?? 0, taskTimeZone(date, old.timeZone ?? 'UTC')).getTime() + (moveMilliseconds ?? 0)) : null
+      const start = moving ? move(old.startDate) : rest.startDate === undefined ? old.startDate : rest.startDate ? new Date(rest.startDate) : null
+      const due = moving ? move(old.dueDate) : rest.dueDate === undefined ? old.dueDate : rest.dueDate ? new Date(rest.dueDate) : null
+      if (start && due && start > due) throw Object.assign(new Error('Deadline precedes start'), { statusCode: 400 })
+      const recurrenceRule = rest.recurrenceRule === undefined ? old.recurrenceRule : rest.recurrenceRule
+      if ((rest.isRecurring ?? old.isRecurring) && (!recurrenceRule || !due)) throw Object.assign(new Error('Recurring tasks require a deadline and rule'), { statusCode: 400 })
+      // Moving a deadline moves its reminders unless explicitly replaced.
+      const shifted = due && old.dueDate && rest.reminderAt === undefined
+        ? shiftReminders(old.reminderAt, due.getTime() - old.dueDate.getTime()) : undefined
       // Обновляем теги если переданы
       if (tagIds !== undefined) {
         await tx.taskTag.deleteMany({ where: { taskId: id } })
@@ -117,22 +156,43 @@ export class TaskService {
         }
       }
 
-      return tx.task.update({
+      const updated = await tx.task.update({
         where: { id },
         data: {
           ...rest,
-          dueDate: rest.dueDate !== undefined ? (rest.dueDate ? new Date(rest.dueDate) : null) : undefined,
-          startDate: rest.startDate !== undefined ? (rest.startDate ? new Date(rest.startDate) : null) : undefined,
-          reminderAt: rest.reminderAt?.map((d) => new Date(d)),
+          dueDate: moving || rest.dueDate !== undefined ? due : undefined,
+          startDate: moving || rest.startDate !== undefined ? start : undefined,
+          reminderAt: rest.reminderAt?.map((d) => new Date(d)) ?? shifted,
+          recurrenceAnchorAt: rest.isRecurring === false ? null
+            : (due?.getTime() !== old.dueDate?.getTime() || (rest.recurrenceRule !== undefined && rest.recurrenceRule !== old.recurrenceRule) || (rest.isRecurring === true && !old.isRecurring)) ? due ?? start : undefined,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         } as any,
         include: taskInclude,
       })
+      const activities = (['status', 'priority', 'title', 'assignee', 'dueDate'] as const).flatMap(key => {
+        const previous = old[key] instanceof Date ? (old[key] as Date).toISOString() : old[key]
+        const current = updated[key] instanceof Date ? (updated[key] as Date).toISOString() : updated[key]
+        return previous === current ? [] : [{ taskId: id, action: key === 'dueDate' ? 'due_date_changed' : `${key}_changed`, oldValue: previous ?? null, newValue: current ?? null }]
+      })
+      if (activities.length) await tx.taskActivity.createMany({ data: activities })
+      if (updated.status === 'DONE') {
+        const next = await advanceRecurringTask(tx, id)
+        nextTaskId = next?.id
+        nextDue = next?.dueDate ?? null
+      }
+      return tx.task.findUniqueOrThrow({ where: { id }, include: taskInclude })
     })
+    const project = await this.prisma.project.findUnique({ where: { id: task.projectId }, select: { workspaceId: true } })
+    if (project) void publish({ type: 'task.updated', workspaceId: project.workspaceId, projectId: task.projectId, taskId: task.id }).catch(() => {})
+    if (project && nextTaskId) void publish({ type: 'task.created', workspaceId: project.workspaceId, projectId: task.projectId, taskId: nextTaskId }).catch(() => {})
+    return { task, nextDue: nextDue as Date | null }
   }
 
   async delete(id: string) {
-    return this.prisma.task.update({ where: { id }, data: { isDeleted: true } })
+    const task = await this.prisma.task.update({ where: { id }, data: { isDeleted: true } })
+    const project = await this.prisma.project.findUnique({ where: { id: task.projectId }, select: { workspaceId: true } })
+    if (project) void publish({ type: 'task.deleted', workspaceId: project.workspaceId, projectId: task.projectId, taskId: task.id }).catch(() => {})
+    return task
   }
 
   /** Перемещение задачи между колонками + reorder */
