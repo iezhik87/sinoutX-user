@@ -44,6 +44,10 @@ const get = async () => {
   assert.equal(res.statusCode, 200, res.body)
   return res.json()
 }
+const compact = await app.inject(url + '&compact=1')
+assert.equal(compact.statusCode, 200)
+assert.deepEqual(compact.json().agentActions, [])
+assert.deepEqual(compact.json().memories, [])
 const data = await get()
 assert.equal(data.todayCount, 14)
 assert.equal(data.projectStats[0].doneTasks, 3)

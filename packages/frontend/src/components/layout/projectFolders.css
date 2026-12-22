@@ -1,0 +1,11 @@
+.pf-row{display:grid;grid-template-columns:minmax(0,1fr) 23px;align-items:center;border-radius:9px}
+.pf-row>div{min-width:0}
+.pf-row:hover,.pf-folder summary:hover,.pf-label:hover{background:rgb(var(--color-primary-500)/.08)}
+.pf-row .sidebar-item{margin:0;gap:6px;padding-right:3px}
+.pf-edit,.pf-folder summary button{padding:4px;color:var(--text-muted)}
+.pf-label,.pf-folder summary{display:flex;align-items:center;gap:6px;min-height:32px;padding:4px 7px;color:var(--text-secondary);font-size:13px;border-radius:8px;cursor:pointer}
+.pf-label{font-size:12px;width:100%}
+.pf-folder summary span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pf-folder:not([open]) summary>svg:first-child{transform:rotate(-90deg)}
+.pf-folder .pf-row{margin-left:12px;border-left:1px solid var(--border-default)}
+.pf-list [data-over=true]{outline:2px solid rgb(var(--color-primary-500));outline-offset:-2px}

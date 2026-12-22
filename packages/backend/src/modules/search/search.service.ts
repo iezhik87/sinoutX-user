@@ -37,7 +37,7 @@ export class SearchService {
    * границу воркспейса для задач задаём списком его проектов.
    */
   async workspaceProjectIds(workspaceId: string): Promise<string[]> {
-    const rows = await this.prisma.project.findMany({ where: { workspaceId }, select: { id: true } })
+    const rows = await this.prisma.project.findMany({ where: { workspaceId,trashedAt:null }, select: { id: true } })
     return rows.map((r) => r.id)
   }
 
@@ -84,6 +84,7 @@ export class SearchService {
           })
           .then((res) => {
             for (const hit of res.hits) {
+              if(hit.projectId&&!projectIds.includes(String(hit.projectId)))continue
               const fmt = (hit as Record<string, unknown>)._formatted as Record<string, string> | undefined
               results.push({
                 id: hit.id as string,
@@ -111,6 +112,7 @@ export class SearchService {
           })
           .then((res) => {
             for (const hit of res.hits) {
+              if(hit.projectId&&!projectIds.includes(String(hit.projectId)))continue
               results.push({
                 id: hit.id as string,
                 type: 'task',
@@ -138,6 +140,7 @@ export class SearchService {
           })
           .then((res) => {
             for (const hit of res.hits) {
+              if(hit.projectId&&!projectIds.includes(String(hit.projectId)))continue
               const fmt = (hit as Record<string, unknown>)._formatted as Record<string, string> | undefined
               const snippet = fmt?.textContent?.trim() || ((hit.textContent as string) ?? '').slice(0, 80)
               results.push({

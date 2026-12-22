@@ -52,7 +52,9 @@ services:
 
   # ═══ Object storage ═══
   minio:
-    image: minio/minio:latest
+    build:
+      context: ./scripts
+      dockerfile: minio.Dockerfile
     restart: unless-stopped
     command: server /data --console-address ":9001"
     volumes:
@@ -62,7 +64,7 @@ services:
       MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD}
     # not published to the host - reachable only inside the Docker network
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/minio/health/ready"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -146,6 +148,12 @@ services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3012}
       APP_URL: ${APP_URL:-}
+      GMAIL_CLIENT_ID: ${GMAIL_CLIENT_ID:-}
+      GMAIL_CLIENT_SECRET: ${GMAIL_CLIENT_SECRET:-}
+      ONLYOFFICE_URL: ${ONLYOFFICE_URL:-}
+      ONLYOFFICE_INTERNAL_URL: ${ONLYOFFICE_INTERNAL_URL:-}
+      ONLYOFFICE_CALLBACK_BASE: ${ONLYOFFICE_CALLBACK_BASE:-}
+      ONLYOFFICE_JWT_SECRET: ${ONLYOFFICE_JWT_SECRET:-}
       SEARXNG_URL: http://searxng:8080
       SEARCH_SERVICE_ENABLED: ${SEARCH_SERVICE_ENABLED:-false}
       SEARCH_SERVICE_URL: ${SEARCH_SERVICE_URL:-http://search-service:8092}
@@ -369,6 +377,31 @@ services:
       DATABASE_URL: postgresql://${DB_USER:-sinout}:${DB_PASSWORD}@postgres:5432/sinout
       JWT_SECRET: ${JWT_SECRET}
 
+  # Optional ONLYOFFICE Docs, enabled by scripts/enable-onlyoffice.sh
+  onlyoffice:
+    profiles: [office]
+    image: onlyoffice/documentserver@sha256:ca17889f10b11141cc6441836aebdd2835cf3e1b49681b2fd6e155c94b7850b3
+    restart: unless-stopped
+    environment:
+      JWT_ENABLED: "true"
+      JWT_HEADER: Authorization
+      JWT_SECRET: ${ONLYOFFICE_JWT_SECRET:-}
+    networks:
+      default: {}
+      office_proxy:
+        aliases: [sinoutx-docs]
+    volumes:
+      - office_data:/var/www/onlyoffice/Data
+      - office_logs:/var/log/onlyoffice
+      - office_cache:/var/lib/onlyoffice
+      - office_db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost/healthcheck | grep -qx true"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 90s
+
   # ═══ Frontend ═══
   frontend:
     build:
@@ -382,7 +415,7 @@ services:
     image: nginx:alpine
     restart: unless-stopped
     ports:
-      - "8090:80"
+      - "${SINOUT_BIND:+${SINOUT_BIND}:}8090:80"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
       - ssl_certs:/etc/nginx/ssl
@@ -393,6 +426,9 @@ services:
         condition: service_started
 
 networks:
+  office_proxy:
+    external: true
+    name: ${ONLYOFFICE_NPM_NETWORK:-sinoutx-office-proxy}
   # Main app network (all services use it by default).
   default: {}
   # Only the SearXNG/search-service pair; the Search service never joins default.
@@ -405,6 +441,10 @@ networks:
   sandbox_net: {}
 
 volumes:
+  office_data:
+  office_logs:
+  office_cache:
+  office_db:
   search_logs:
   # Used by default (when *_DATA_DIR / UPLOADS_DIR are not set in .env).
   postgres_data:

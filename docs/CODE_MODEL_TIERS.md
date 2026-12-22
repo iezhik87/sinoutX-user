@@ -18,6 +18,15 @@ never forwarded upstream. An explicitly selected unconfigured tier returns HTTP
 An incomplete/broken `code` slot also fails for explicit `medium`; omitting the
 field retains the old fallback behavior.
 
+For explicit light, medium and strong tiers, a client can pin the model with
+`routing_key`. Generate a fresh UUID on the first user request and keep the
+same UUID and tier through tool calls. No classifier runs for this mode.
+Switching tier, provider, model, base URL or switching between manual and auto
+with an existing key returns `model_route_changed`. A missing key in storage
+on a keyed continuation returns `model_route_expired`. Credential rotation
+and price limit changes apply on the next request. Clients omitting the key
+keep their original behavior. A removed tier still returns `model_tier_not_configured`.
+
 No database migration is required. The existing JSON settings and encrypted keys
 are retained. New slots use the same encrypted storage and admin-only editing.
 Each new slot may reuse the language model's key for the same provider, or have

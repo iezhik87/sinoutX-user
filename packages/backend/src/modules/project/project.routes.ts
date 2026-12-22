@@ -1,7 +1,10 @@
+import { TOOL_CATALOG } from '../ai/ai.tools.js'
+import { moveProjectToTrash, trashRoutes } from './trash.js'
 import { FastifyInstance } from 'fastify'
 import { projectContext } from '../../lib/projectMemory.js'
 import { fromWall, validTimeZone, wallDate } from '../../lib/planning.js'
 import { Prisma, PrismaClient } from '@prisma/client'
+import { projectBriefRoutes } from './project-brief.js'
 import { ProjectService } from './project.service.js'
 import {
   createProjectSchema,
@@ -19,6 +22,8 @@ import { config } from '../../config/index.js'
 
 export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
   const service = new ProjectService(prisma)
+  projectBriefRoutes(fastify, prisma)
+  trashRoutes(fastify,prisma)
 
   // GET /workspaces/:workspaceId/projects
   fastify.get<{ Params: { workspaceId: string } }>('/workspaces/:workspaceId/projects', async (req, reply) => {
@@ -51,7 +56,7 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
   // PATCH /projects/:id
   fastify.patch<{ Params: { id: string } }>('/projects/:id', async (req, reply) => {
     const { id } = projectParamsSchema.parse(req.params)
-    const project = await prisma.project.findUnique({ where: { id }, select: { workspaceId: true } })
+    const project = await prisma.project.findUnique({ where: { id,trashedAt:null }, select: { workspaceId: true } })
     if (!project) return reply.status(404).send({ statusCode: 404, error: 'Not Found', message: 'Project not found' })
     if (await denyIfNotMember(prisma, project.workspaceId, req.authUser!.id, reply)) return
     const data = updateProjectSchema.parse(req.body)
@@ -61,14 +66,46 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
   })
 
   // DELETE /projects/:id
-  fastify.delete<{ Params: { id: string } }>('/projects/:id', async (req, reply) => {
-    const { id } = projectParamsSchema.parse(req.params)
-    const exists = await prisma.project.findUnique({ where: { id }, select: { id: true, workspaceId: true } })
-    if (!exists) return reply.status(404).send({ error: 'Project not found' })
-    if (await denyIfNotMember(prisma, exists.workspaceId, req.authUser!.id, reply)) return
-    await writeAuditLog(prisma, { action: 'project.deleted', workspaceId: exists.workspaceId, userId: req.authUser!.id, resourceType: 'project', resourceId: id, ip: req.ip })
-    await service.delete(id)
-    return reply.status(204).send()
+  for (const keepFiles of [false,true]) {
+    fastify.delete<{ Params: { id: string } }>('/projects/:id'+(keepFiles?'/keep-files':''), async (req, reply) => {
+      const { id } = projectParamsSchema.parse(req.params)
+      const exists = await prisma.project.findUnique({ where: { id }, select: { id: true, workspaceId: true } })
+      if (!exists) return reply.status(404).send({ error: 'Project not found' })
+      if (await denyIfNotMember(prisma, exists.workspaceId, req.authUser!.id, reply)) return
+      await moveProjectToTrash(prisma,exists.workspaceId,id,keepFiles)
+      await writeAuditLog(prisma, { action: 'project.deleted', workspaceId: exists.workspaceId, userId: req.authUser!.id, resourceType: 'project', resourceId: id, ip: req.ip })
+      return reply.status(204).send()
+    })
+  }
+
+  fastify.get('/projects/:id/changes', async (req,reply)=>{
+    const {id:projectId}=projectParamsSchema.parse(req.params)
+    if(await denyIfNoProjectAccess(prisma,projectId,req.authUser!.id,reply))return
+    const latest={take:30,orderBy:{createdAt:'desc' as const}}
+    // Project guests do not inherit access to workspace conversation metadata.
+    const [versions,tasks,files,messages]=await Promise.all([
+      prisma.pageVersion.findMany({...latest,where:{page:{projectId,isDeleted:false,isMemory:false}},
+        select:{pageId:true,createdAt:true,version:true,page:{select:{title:true}}}}),
+      prisma.taskActivity.findMany({...latest,where:{task:{projectId,isDeleted:false}},
+        select:{taskId:true,createdAt:true,action:true,task:{select:{title:true}}}}),
+      prisma.officeRevision.findMany({...latest,where:{attachment:{projectId}},
+        select:{attachmentId:true,createdAt:true,attachment:{select:{filename:true}}}}),
+      prisma.aiMessage.findMany({...latest,where:{role:'assistant',toolCalls:{not:Prisma.AnyNull},
+        conversation:{projectId,workspace:{members:{some:{userId:req.authUser!.id,role:{not:'VIEWER'}}}}}},
+        select:{createdAt:true,toolCalls:true}}),
+    ])
+    const actions=messages.flatMap(m=>Array.isArray(m.toolCalls)?m.toolCalls.flatMap(call=>{
+      if(!call||typeof call!=='object'||Array.isArray(call)||(call.status!=='done'&&call.status!=='error'))return []
+      const tool=TOOL_CATALOG.find(t=>t.name===call.name)
+      if(!tool)return []
+      return [{item:'chat',title:tool.description,english:tool.description_en,time:m.createdAt,kind:call.status==='error'?'aiError':'ai'}]
+    }):[])
+    return reply.send([
+      ...actions,
+      ...versions.map(v=>({item:'p-'+v.pageId,title:v.page.title,time:v.createdAt,kind:'page',version:v.version})),
+      ...tasks.map(v=>({item:'tasks',taskId:v.taskId,title:v.task.title,time:v.createdAt,kind:v.action})),
+      ...files.map(v=>({item:'f-'+v.attachmentId,title:v.attachment.filename,time:v.createdAt,kind:'office'})),
+    ].sort((a,b)=>b.time.getTime()-a.time.getTime()).slice(0,30))
   })
 
   // GET /workspaces/:workspaceId/dashboard — агрегированная статистика для главной страницы
@@ -77,7 +114,7 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
     async (req, reply) => {
       const { workspaceId } = z.object({ workspaceId: z.string().cuid() }).parse(req.params)
       if (await denyIfNotMember(prisma, workspaceId, req.authUser!.id, reply, { allowViewer: true })) return
-      const { timeZone } = z.object({ timeZone: z.string().max(80).refine(validTimeZone).default('UTC') }).parse(req.query)
+      const { timeZone, compact } = z.object({ compact: z.literal('1').optional(), timeZone: z.string().max(80).refine(validTimeZone).default('UTC') }).parse(req.query)
       const day = wallDate(new Date(), timeZone)
       day.setUTCHours(0, 0, 0, 0)
       const todayStart = fromWall(day, timeZone)
@@ -91,17 +128,18 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
 
       const today = { ...overdue, dueDate: { gte: todayStart, lt: todayEnd } }
       // Conversation history and the memory editor are unavailable to viewers.
-      const member = await prisma.workspaceMember.findUnique({
+      const member = compact ? null : await prisma.workspaceMember.findUnique({
         where: { workspaceId_userId: { workspaceId, userId: req.authUser!.id } }, select: { role: true },
       })
       const showAI = member && member.role !== 'VIEWER'
       const [projectStats, overdueTasks, todayTasks, overdueCount, todayCount, pages, messages] = await Promise.all([
         // Статистика задач по проектам (total + done)
         prisma.project.findMany({
-          where: { workspaceId },
+          where: { workspaceId,trashedAt:null },
           orderBy: { position: 'asc' },
           select: {
             id: true,
+            brief: { select: { goal: true, stage: true, updatedAt: true } },
             _count: {
               select: {
                 tasks: { where: { isDeleted: false } },
@@ -116,6 +154,7 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
           return projects.map(p => ({
             id: p.id,
             totalTasks: p._count.tasks,
+            ...(p.brief && { brief: p.brief }),
             doneTasks: doneCounts.get(p.id) ?? 0,
           }))
         }),
@@ -182,7 +221,7 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
   // own workspace). Registered as a static route (matched before /projects/:id).
   fastify.get('/projects/shared', async (req, reply) => {
     const memberships = await prisma.projectMember.findMany({
-      where: { userId: req.authUser!.id },
+      where: { userId: req.authUser!.id,project:{trashedAt:null} },
       select: {
         role: true,
         project: {
@@ -208,7 +247,7 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
   fastify.get('/people', async (req, reply) => {
     const me = req.authUser!.id
     const mine = await prisma.project.findMany({
-      where: { workspace: { members: { some: { userId: me, role: 'OWNER' } } } },
+      where: { trashedAt:null, workspace: { members: { some: { userId: me, role: 'OWNER' } } } },
       select: { id: true, name: true, icon: true, color: true },
       orderBy: { createdAt: 'asc' },
     })
@@ -295,7 +334,7 @@ export async function projectRoutes(fastify: FastifyInstance, prisma: PrismaClie
     const { email, role } = z.object({ email: z.string().email(), role: z.enum(['VIEWER', 'EDITOR']).default('EDITOR') }).parse(req.body)
     if (await denyIfNoProjectAccess(prisma, id, req.authUser!.id, reply, { write: true })) return
     const target = await prisma.user.findUnique({ where: { email: email.toLowerCase() }, select: { id: true } })
-    const project = await prisma.project.findUnique({ where: { id }, select: { workspaceId: true, name: true } })
+    const project = await prisma.project.findUnique({ where: { id,trashedAt:null }, select: { workspaceId: true, name: true } })
 
     // No account yet → invite. The seat is checked now so we do not promise what
     // cannot be delivered, and AGAIN at redemption so the promise cannot be

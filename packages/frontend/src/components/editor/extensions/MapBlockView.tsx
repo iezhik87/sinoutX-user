@@ -1,3 +1,4 @@
+import { useT } from '@/i18n'
 import { NodeViewWrapper } from '@tiptap/react'
 import { Trash2, Map } from 'lucide-react'
 
@@ -8,6 +9,7 @@ export function MapBlockView({
   node: { attrs: { src: string; provider: string; label: string; height: string } }
   deleteNode: () => void
 }) {
+  const t = useT()
   return (
     <NodeViewWrapper className="my-3 group/map relative" contentEditable={false}>
       <div className="rounded-xl overflow-hidden border border-slate-700 hover:border-slate-600 transition-colors">
@@ -20,7 +22,7 @@ export function MapBlockView({
           <button
             onMouseDown={(e) => { e.preventDefault(); deleteNode() }}
             className="p-1 text-slate-600 hover:text-red-400 transition-colors"
-            title="Удалить карту"
+            title={t.interfaceLabels.removeMap}
           >
             <Trash2 size={12} />
           </button>

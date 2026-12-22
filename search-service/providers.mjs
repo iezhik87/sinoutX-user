@@ -3,7 +3,7 @@ export class ProviderError extends Error {
   constructor(code, status) { super(code); this.code = code; this.status = status }
 }
 
-export function text(html = '') {
+export function text(html = '', structured = false) {
   const source = String(html), lower = source.toLowerCase(), parts = []
   let at = 0
   // Linear scan, including malformed markup. Never execute scripts or load resources.
@@ -21,11 +21,14 @@ export function text(html = '') {
       if (tail < 0) break
       at = tail + 1
     } else at = end + 1
-    parts.push(' ')
+    const boundary = structured && lower.slice(start + 1, start + 24).match(/^(\/?(?:tr|td|th|p|br|h[1-6]|li|div))\b/)?.[1]
+    parts.push(!boundary ? ' ' : /^\/t[dh]$/.test(boundary) ? ' | ' : /^t[dh]$/.test(boundary) ? ' ' : '\n')
   }
-  return parts.join('').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+  const decoded = parts.join('').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
     .replace(/&#(x[0-9a-f]+|[0-9]+);/gi, (_, value) => { const code = value[0].toLowerCase() === 'x' ? parseInt(value.slice(1), 16) : Number(value); return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '' })
-    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/\s+/g, ' ').trim()
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&(?:mdash|ndash);/g, '—').replace(/&laquo;/g, '«').replace(/&raquo;/g, '»')
+  if (!structured) return decoded.replace(/\s+/g, ' ').trim()
+  return decoded.split('\n').map(line => line.replace(/\s+/g, ' ').trim().replace(/ \|$/, '')).filter(Boolean).join('\n')
 }
 
 async function boundedBody(response, max = 2_000_000) {

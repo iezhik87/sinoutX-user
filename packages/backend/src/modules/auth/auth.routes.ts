@@ -12,7 +12,7 @@ import { sendPasswordResetEmail, sendVerificationEmail, isEmailConfigured } from
 import { writeAuditLog } from '../../lib/audit.js'
 import { credit, signupGrantMicroUsd } from '../../lib/wallet.js'
 import { isBillingEnabled } from '../../lib/billingMode.js'
-import { isSoloEdition } from '../../lib/edition.js'
+import { createRegisteredUser, isSoloEdition } from '../../lib/edition.js'
 import { findUsableInvite, redeemInvitesFor } from '../../lib/invites.js'
 import { markFrozen } from '../../lib/frozen.js'
 import { config } from '../../config/index.js'
@@ -97,15 +97,14 @@ export async function authRoutes(app: FastifyInstance, prisma: PrismaClient) {
     const passwordHash = await hashPassword(body.password)
     const isFirst = userCount === 0
     const emailConfigured = await isEmailConfigured(prisma)
-    const user = await prisma.user.create({
-      data: {
-        email: body.email,
-        name: body.name,
-        passwordHash,
-        role: isFirst ? 'OWNER' : 'MEMBER',
-        isVerified: !emailConfigured,
-      },
+    const user = await createRegisteredUser(prisma, {
+      email: body.email,
+      name: body.name,
+      passwordHash,
+      role: isFirst ? 'OWNER' : 'MEMBER',
+      isVerified: !emailConfigured,
     })
+    if (!user) return reply.status(403).send({ error: 'owner_exists' })
 
     // Single-workspace model: EVERY user gets their own Personal workspace
     // (memory, personal modules, settings live here). Collaboration is via
@@ -117,12 +116,12 @@ export async function authRoutes(app: FastifyInstance, prisma: PrismaClient) {
     // if it has since been taken.
     // Every pending invitation for this address, not just the one in the link:
     // someone may have been invited twice, or have signed up on their own.
-    const redeemed = await redeemInvitesFor(prisma, user.id, user.email).catch(() => [])
+    const redeemed = isSoloEdition() ? [] : await redeemInvitesFor(prisma, user.id, user.email).catch(() => [])
     const joined = redeemed.filter((r) => r.granted).length
     const refused = redeemed.length - joined
 
     // A grant, if the operator chose to give one (zero by default).
-    if (config.WALLET_SIGNUP_GRANT_USD > 0) {
+    if (!isSoloEdition() && config.WALLET_SIGNUP_GRANT_USD > 0) {
       await credit(prisma, user.id, signupGrantMicroUsd(), { kind: 'grant', note: 'signup' })
         .catch(() => false)
     }
@@ -336,12 +335,26 @@ export async function authRoutes(app: FastifyInstance, prisma: PrismaClient) {
   app.get('/auth/me', { preHandler: authenticate }, async (req, reply) => {
     const user = await prisma.user.findUnique({
       where: { id: req.authUser!.id },
-      select: { id: true, email: true, name: true, role: true, createdAt: true, frozenAt: true },
+      select: { id: true, email: true, name: true, role: true, createdAt: true, frozenAt: true, setupStep: true },
     })
     if (!user) return reply.status(404).send({ error: 'User not found' })
     // frozenAt lets the client show the banner before the user discovers the
     // freeze by having a save silently rejected.
-    return reply.send(user)
+    return reply.send(isSoloEdition() ? { ...user, frozenAt: null } : { ...user, setupStep: 0 })
+  })
+
+  app.patch('/auth/setup', { preHandler: authenticate }, async (req, reply) => {
+    if (!isSoloEdition()) return reply.code(403).send({ error: 'solo_edition' })
+    const { from, step } = z.object({
+      from: z.number().int().min(3).max(6),
+      step: z.union([z.literal(0), z.number().int().min(3).max(6)]),
+    }).strict().refine(({ from, step }) => step === 0 ? from === 6 : Math.abs(from - step) === 1).parse(req.body)
+    const result = await prisma.user.updateMany({
+      where: { id: req.authUser!.id, role: 'OWNER', setupStep: from },
+      data: { setupStep: step },
+    })
+    if (!result.count) return reply.code(409).send({ error: 'setup_changed' })
+    return reply.send({ setupStep: step })
   })
 
   // POST /auth/logout — клиент просто удаляет токен, но можно добавить blacklist

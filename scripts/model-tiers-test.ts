@@ -202,6 +202,29 @@ async function main() {
     assert.ok(activePricingSlots().some((s) => s.slot === 'codeRouter' && s.model === 'router'))
     check('real model selection, independent reasoning, allow-list and usage/pricing for every tier')
 
+    const manual={model_tier:'light',routing_key:randomUUID()}
+    const manualStep={...manual,messages:[{role:'tool',content:'Done',tool_call_id:'step'}]}
+    const beforeManual=routerCalls
+    assert.equal((await ask(manual)).json().model,'light-model-v2')
+    assert.equal((await ask(manualStep)).json().model,'light-model-v2')
+    const beforeMismatch=providerRequests.length
+    const changedTier=await ask({...manualStep,model_tier:'strong'},{'x-lang':'en'})
+    assert.equal(changedTier.statusCode,409)
+    assert.match(changedTier.json().error.message,/Start a new turn/)
+    assert.equal((await ask({...manual,model_tier:'auto',routing_task:'Task'})).json().error.code,'model_route_changed')
+    const expired=await ask({...manualStep,routing_key:randomUUID()},{'x-lang':'be'})
+    assert.equal(expired.json().error.code,'model_route_expired')
+    assert.match(expired.json().error.message,/Пачніце/)
+    await saveManaged(prisma,{codeLight:{model:'manual-replacement'}})
+    assert.equal((await ask(manualStep)).json().error.code,'model_route_changed')
+    assert.equal(providerRequests.length,beforeMismatch)
+    await saveManaged(prisma,{codeLight:{model:'light-model-v2',apiKey:'rotated'}})
+    assert.equal((await ask(manualStep)).statusCode,200)
+    assert.equal(lastAuthorization,'Bearer rotated')
+    await saveManaged(prisma,{codeLight:{apiKey:'light-key'}})
+    assert.equal(routerCalls,beforeManual)
+    check('manual routing key pins model and tier, allows key rotation and never invokes the classifier')
+
     const stream = await ask({ model_tier: 'strong', stream: true })
     assert.equal(stream.headers['x-sinoutx-model-tier'], 'strong')
     assert.match(stream.body, /strong-model/)
@@ -355,12 +378,18 @@ async function main() {
     check('finite nonnegative caps, independent tiers, encrypted settings preserved; explicit caps work without billing')
 
     const priceCheck = () => app.inject({ method: 'POST', url: '/admin/managed/price-check', headers: { 'x-api-key': 'test' }, payload: { slot: 'codeLight' } })
+    const priceTurn={model_tier:'light',routing_key:randomUUID()}
+    assert.equal((await ask(priceTurn)).statusCode,200)
+    assert.deepEqual(providerRequests.at(-1).provider.max_price,{prompt:1,completion:3})
     assert.equal((await priceCheck()).json().status, 'blocked')
     await saveManaged(prisma, { codeLight: { maxPrice: { prompt: 2, completion: 4 } } })
     assert.equal((await priceCheck()).json().status, 'compatible')
     assert.equal((await app.inject('/llm/model-tiers')).json().tiers.find((t: any) => t.id === 'light').configured, true)
     check('public per-endpoint prices checked together; capabilities remain backward compatible')
 
+    assert.equal((await ask({...priceTurn,messages:manualStep.messages})).statusCode,200)
+    assert.deepEqual(providerRequests.at(-1).provider.max_price,{prompt:2,completion:4})
+    check('pinned manual route applies updated token price limits on continuation')
     for (const failure of ['http', 'json', 'sse', 'retry'] as const) {
       priceFailure = failure
       const start = providerRequests.length

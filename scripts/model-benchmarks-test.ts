@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { LiveBenchClient, parseBenchmarkCsv, parseBenchmarkRuns, attachModelBenchmark, type BenchmarkResult } from '../packages/backend/src/lib/modelBenchmarks.ts'
 import { taskBenchmark, compareBenchmark } from '../packages/frontend/src/lib/modelBenchmarks.ts'
-import { emptyModelFilters, matchesModelFilters } from '../packages/frontend/src/lib/modelFilters.ts'
+import { emptyModelFilters, matchesModelFilters, filterCatalog } from '../packages/frontend/src/lib/modelFilters.ts'
 import { WORKER_FIELDS, WORKER_PROFILES, workerFilters } from '../packages/frontend/src/lib/workerProfiles.ts'
 import { WORKER_SLOTS } from '../packages/backend/src/lib/codeWorkers.ts'
 
@@ -86,6 +86,20 @@ async function main() {
   assert.equal(workerFilters('codeCoding').benchmarkTask, 'coding')
   const a = { ...measured, tags: ['tools'], id: 'a', benchmark: { ...benchmark!, runs: [{ model: 'a', scores: { coding: 95, research: 20 } }] } }
   const b = { ...a, id: 'b', benchmark: { ...benchmark!, runs: [{ model: 'b', scores: { coding: 30, research: 90 } }] } }
+  const choice={...emptyModelFilters(),benchmarkPresence:'competitive' as const,benchmarkTask:'coding' as const}
+  const options=[a,b,{...a,id:'equal'},{...a,id:'expensive',completionPer1M:4},
+    {...a,id:'tradeoff',promptPer1M:0.2,completionPer1M:5},
+    {...a,id:'stale',benchmark:{...a.benchmark,stale:true}},
+    {...a,id:'unknown',promptPer1M:null},{...a,id:'invalid',completionPer1M:-1},
+    {...b,id:'other-release',benchmark:{...b.benchmark,release:'isolated-release'}},missing]
+  const picked=(filters=choice)=>filterCatalog(options,filters,m=>m).map(m=>m.id)
+  assert.deepEqual(picked(),['a','equal','tradeoff','other-release'])
+  assert.deepEqual(filterCatalog(options,{...choice,benchmarkTask:'research'},m=>m).map(m=>m.id),['b','tradeoff','other-release'])
+  assert.deepEqual(picked({...choice,maxCompletion:'2',minScore:'80'}),['a','equal'])
+  assert.deepEqual(filterCatalog([a,{...b,promptPer1M:0,completionPer1M:0}],choice,m=>m).map(m=>m.id),['a','b'])
+  assert.deepEqual(filterCatalog([b],choice,m=>m),[b])
+  assert.deepEqual(filterCatalog(options,emptyModelFilters(),m=>m),options)
+  console.log('PASS task-specific price and quality choices, distinct releases, ties, rate tradeoffs and missing data')
   assert.equal([a, b].sort((a, b) => compareBenchmark(a, b, workerFilters('codeResearch').benchmarkTask))[0].id, 'b')
   assert.equal([a, b].sort((a, b) => compareBenchmark(a, b, workerFilters('codeCoding').benchmarkTask))[0].id, 'a')
   assert.equal(matchesModelFilters({ ...a, tags: [] }, workerFilters('codeCoding')), false)

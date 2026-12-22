@@ -225,7 +225,8 @@ export function BlockEditor({
     query: '',
     pos: { x: 0, y: 0 },
   })
-  const [aiWrite, setAiWrite] = useState<{ action: AiWriteAction; contextText: string; replaceFrom: number; replaceTo: number } | null>(null)
+  const [revert,setRevert]=useState<{undo:()=>void}>()
+  const [aiWrite, setAiWrite] = useState<{ original:object; action: AiWriteAction; contextText: string; replaceFrom: number; replaceTo: number } | null>(null)
   const [aiImageOpen, setAiImageOpen] = useState(false)
   const [imageInsertOpen, setImageInsertOpen] = useState(false)
   const [aiAudioOpen, setAiAudioOpen] = useState(false)
@@ -242,7 +243,7 @@ export function BlockEditor({
   function runAiOnSelection(action: AiWriteAction) {
     if (!editor || !selectionBtn) return
     const { from, to } = editor.state.selection
-    setAiWrite({ action, contextText: selectionBtn.text, replaceFrom: from, replaceTo: to })
+    setAiWrite({ original:editor.state.doc,action, contextText: selectionBtn.text, replaceFrom: from, replaceTo: to })
     setAiMenuOpen(false)
     setSelectionBtn(null)
   }
@@ -344,6 +345,7 @@ export function BlockEditor({
       setTimeout(() => linkifyDocument(editor), 0)
     },
     onUpdate({ editor }) {
+      setRevert(undefined)
       linkifyDocument(editor)
       onChange?.(editor.getJSON() as Record<string, unknown>)
       setIsTableActive(editor.isActive('table'))
@@ -434,7 +436,7 @@ export function BlockEditor({
   // from page.content with the full editor schema (preserves all custom nodes).
   const seededRef = useRef(false)
   useEffect(() => {
-    if (!collab || !editor || seededRef.current) return
+    if (!editable || !collab || !editor || seededRef.current) return
     const trySeed = () => {
       if (seededRef.current || !editor.isEmpty) return
       const body = (content?.content as unknown[] | undefined) ?? []
@@ -452,7 +454,7 @@ export function BlockEditor({
     trySeed()
     collab.provider.on('synced', trySeed)
     return () => { collab.provider.off('synced', trySeed) }
-  }, [collab, editor, content])
+  }, [collab, editor, content, editable])
 
 
   useEffect(() => {
@@ -570,7 +572,7 @@ export function BlockEditor({
       }
 
       if (!contextText) return
-      setAiWrite({ action, contextText, replaceFrom, replaceTo })
+      setAiWrite({ original:editor.state.doc,action, contextText, replaceFrom, replaceTo })
     }
     document.addEventListener('editor:ai-write', handler)
     return () => document.removeEventListener('editor:ai-write', handler)
@@ -1189,23 +1191,39 @@ export function BlockEditor({
         />
       )}
 
+      {revert&&<button className="fixed z-50 bottom-8 left-1/2 -translate-x-1/2 btn-primary" onClick={revert.undo}>
+        {language==='en'?'Undo AI edit':language==='be'?'Скасаваць праўку ШІ':'Отменить правку ИИ'}
+      </button>}
       {/* ── AI writing panel ──────────────────────────────────── */}
       {aiWrite && (
         <AiWritingPanel
           action={aiWrite.action}
           contextText={aiWrite.contextText}
           onInsert={(text) => {
-            if (!editor) return
-            if (aiWrite.action === 'explain') {
-              // Keep the selected term; add the explanation right after it as a new paragraph.
-              editor.chain().focus().insertContentAt(aiWrite.replaceTo, `\n\n${text}`).run()
-            } else if (aiWrite.replaceFrom === aiWrite.replaceTo) {
-              editor.chain().focus().insertContentAt(aiWrite.replaceFrom, text).run()
-            } else {
-              editor.chain().focus().deleteRange({ from: aiWrite.replaceFrom, to: aiWrite.replaceTo })
-                .insertContentAt(aiWrite.replaceFrom, text).run()
-            }
+            if(editor.isDestroyed||!editor.isEditable||editor.state.doc!==aiWrite.original)return false
+            const {replaceFrom,replaceTo,action}=aiWrite
+            const from=action==='explain'?replaceTo:replaceFrom
+            const content=(action==='explain'?'\n\n':'')+text
+            // Plain text only. Never interpret a model response as HTML.
+            const lines=content.split(/\r?\n/)
+            const nodes=lines.flatMap((line,i)=>[...(i?[{type:'hardBreak'}]:[]),...(line?[{type:'text',text:line}]:[])])
+            const original=editor.state.doc
+            const applied=editor.chain().focus().insertContentAt({from,to:replaceTo},nodes).run()
+            if(!applied||original.eq(editor.state.doc))return false
+            const after=editor.state.doc
+            setRevert({undo:()=>{
+              if(!editor.isDestroyed&&editor.state.doc===after&&editor.isEditable){
+                const start=after.content.findDiffStart(original.content)
+                const end=after.content.findDiffEnd(original.content)
+                if(start!==null&&end){
+                  const overlap=Math.max(0,start-Math.min(end.a,end.b))
+                  editor.view.dispatch(editor.state.tr.replace(start,end.a+overlap,original.slice(start,end.b+overlap)))
+                }
+              }
+              setRevert(undefined)
+            }})
             setAiWrite(null)
+            return true
           }}
           onDiscard={() => setAiWrite(null)}
         />

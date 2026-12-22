@@ -3,7 +3,7 @@ import archiver from 'archiver'
 import { config } from '../config/index.js'
 import { promises as fs } from 'fs'
 import { join } from 'path'
-import { minio, BUCKET } from './storage.js'
+import { minio, BUCKET, OFFICE_BUCKET } from './storage.js'
 
 // Configured server backup destinations. Set BACKUP_DIRS to a ';'-separated
 // list of "Label=/abs/path" entries (mount each path into the container via
@@ -25,18 +25,18 @@ export function dirByLabel(label?: string): { label: string; path: string } | un
 export async function gatherGlobalData(prisma: PrismaClient) {
   const [
     users, workspaces, members, projects, pages, tasks, taskTags, notes,
-    calendarEvents, budgetEntries, boards, links, tags, attachments, integrations,
+    calendarEvents, budgetEntries, boards, links, tags, attachments, integrations, officeRevisions,
   ] = await Promise.all([
     prisma.user.findMany(), prisma.workspace.findMany(), prisma.workspaceMember.findMany(),
     prisma.project.findMany(), prisma.page.findMany(), prisma.task.findMany(),
     prisma.taskTag.findMany(), prisma.note.findMany(), prisma.calendarEvent.findMany(),
     prisma.budgetEntry.findMany(), prisma.board.findMany(), prisma.link.findMany(),
-    prisma.tag.findMany(), prisma.attachment.findMany(), prisma.integration.findMany(),
+    prisma.tag.findMany(), prisma.attachment.findMany(), prisma.integration.findMany(), prisma.officeRevision.findMany(),
   ])
   return {
     backupVersion: '3.0-global', exportedAt: new Date().toISOString(),
     users, workspaces, members, projects, pages, tasks, taskTags, notes,
-    calendarEvents, budgetEntries, boards, links, tags, attachments, integrations,
+    calendarEvents, budgetEntries, boards, links, tags, attachments, integrations, officeRevisions,
   }
 }
 
@@ -61,8 +61,8 @@ export interface BackupFileStats {
 // that errors mid-flight takes the whole archive down with it (archiver's error
 // handler fires); buffering isolates the failure to that one file and lets us
 // measure it.
-async function fetchObject(storagePath: string): Promise<Buffer> {
-  const stream = await minio.getObject(BUCKET, storagePath)
+async function fetchObject(storagePath: string, bucket: string): Promise<Buffer> {
+  const stream = await minio.getObject(bucket, storagePath)
   const chunks: Buffer[] = []
   for await (const c of stream) chunks.push(c as Buffer)
   return Buffer.concat(chunks)
@@ -73,10 +73,10 @@ async function fetchObject(storagePath: string): Promise<Buffer> {
 export const BACKUP_MINIO_PREFIX = 'backups/'
 
 /** Every object key in the bucket except stored backups. */
-async function listBucketObjects(): Promise<string[]> {
+async function listBucketObjects(bucket: string): Promise<string[]> {
   return new Promise((resolve, reject) => {
     const out: string[] = []
-    const stream = minio.listObjectsV2(BUCKET, '', true)
+    const stream = minio.listObjectsV2(bucket, bucket === OFFICE_BUCKET ? 'office-documents/' : '', true)
     stream.on('data', (o) => { if (o.name && !o.name.startsWith(BACKUP_MINIO_PREFIX)) out.push(o.name) })
     stream.on('end', () => resolve(out))
     stream.on('error', reject)
@@ -90,11 +90,14 @@ async function listBucketObjects(): Promise<string[]> {
  * out of the backup. A file now escapes only by not existing.
  */
 export async function appendBucketFiles(archive: archiver.Archiver): Promise<BackupFileStats> {
-  const names = await listBucketObjects()
+  const names = (await listBucketObjects(BUCKET)).map(name=>({name,bucket:BUCKET}))
+  if (await minio.bucketExists(OFFICE_BUCKET)) {
+    for (const name of await listBucketObjects(OFFICE_BUCKET)) names.push({name,bucket:OFFICE_BUCKET})
+  }
   const stats: BackupFileStats = { total: names.length, included: 0, skipped: 0, bytes: 0, skippedSample: [] }
-  for (const name of names) {
+  for (const {name,bucket} of names) {
     try {
-      const buf = await fetchObject(name)
+      const buf = await fetchObject(name,bucket)
       archive.append(buf, { name: `files/${name}` })
       stats.included++
       stats.bytes += buf.byteLength

@@ -62,7 +62,8 @@ api.interceptors.response.use(
     // against a stale workspace selection (self-heals once the workspace list
     // loads), so don't toast it — but keep 403 on writes visible (e.g. a save
     // rejected because of VIEWER role or a workspace membership problem).
-    const silent = status === 401 || status === 404 || (status === 403 && method === 'get')
+    // The mail reader displays a localized inline error for every request.
+    const silent = error.config?.url?.startsWith('/mail/') || status === 401 || status === 404 || (status === 403 && method === 'get')
 
     // 402 = the account is frozen for non-payment. A toast per rejected write
     // would be a wall of toasts; raise the banner instead and stay quiet.
@@ -178,6 +179,7 @@ export interface PageTreeNode extends PageMeta {
 }
 
 export interface Page extends PageMeta {
+  canEdit?: boolean
   projectId: string
   coverImage: string | null
   content: Record<string, unknown>
@@ -228,7 +230,7 @@ export interface DashboardStats {
   overdueCount?: number
   memories?: { projectId: string; name: string; updatedAt: string; excerpt: string }[]
   agentActions?: { name: string; status: 'done' | 'error'; createdAt: string }[]
-  projectStats: { id: string; totalTasks: number; doneTasks: number }[]
+  projectStats: { id: string; totalTasks: number; doneTasks: number; brief?: { goal: string; stage: string; updatedAt: string } }[]
   overdueTasks: { id: string; title: string; dueDate: string; priority: string; status: string; projectId: string }[]
   todayTasks: { id: string; title: string; dueDate: string; priority: string; status: string; projectId: string }[]
 }
@@ -250,7 +252,7 @@ export const projectApi = {
     api.post<Project>('/projects', data).then((r) => r.data),
   update: (id: string, data: Partial<Project>) =>
     api.patch<Project>(`/projects/${id}`, data).then((r) => r.data),
-  delete: (id: string) => api.delete(`/projects/${id}`),
+  delete: (id: string,keepFiles=false) => api.delete(`/projects/${id}`+(keepFiles?'/keep-files':'')),
   reorder: (workspaceId: string, ids: string[]) =>
     api.post(`/workspaces/${workspaceId}/projects/reorder`, { ids }),
   // Project-level sharing
@@ -265,7 +267,7 @@ export const projectApi = {
   people: () => api.get<PeopleOverview>('/people').then((r) => r.data),
   revokeInvite: (inviteId: string) => api.delete(`/people/invites/${inviteId}`),
   getDashboard: (workspaceId: string) =>
-    api.get<DashboardStats>(`/workspaces/${workspaceId}/dashboard`, { params: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone } }).then((r) => r.data),
+    api.get<DashboardStats>(`/workspaces/${workspaceId}/dashboard`, { params: { compact: 1, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone } }).then((r) => r.data),
 }
 
 // ─── Page API ─────────────────────────────────────────────────────────────────
@@ -276,7 +278,7 @@ export const pageApi = {
   getTree: (projectId: string) =>
     api.get<PageTreeNode[]>(`/projects/${projectId}/pages/tree`).then((r) => r.data),
   getById: (id: string) => api.get<Page>(`/pages/${id}`).then((r) => r.data),
-  create: (data: { projectId: string; title?: string; parentPageId?: string | null; icon?: string; type?: 'PAGE' | 'FOLDER' }) =>
+  create: (data: { projectId: string; title?: string; parentPageId?: string | null; icon?: string; content?: Record<string,unknown>; type?: 'PAGE' | 'FOLDER' }) =>
     api.post<Page>('/pages', data).then((r) => r.data),
   update: (id: string, data: { expectedUpdatedAt?: string; title?: string; content?: Record<string, unknown>; icon?: string | null; parentPageId?: string | null }) =>
     api.patch<Page>(`/pages/${id}`, data).then((r) => r.data),
@@ -547,8 +549,8 @@ export const taskApi = {
 
 // ─── Automation API ───────────────────────────────────────────────────────────
 
-export type AutomationTrigger = 'status_changed_to' | 'priority_changed_to' | 'task_created' | 'task_assigned'
-export type AutomationAction = 'set_status' | 'set_priority' | 'set_due_today' | 'add_tag' | 'send_notification'
+export type AutomationTrigger = 'status_changed_to' | 'priority_changed_to' | 'task_created' | 'task_assigned' | 'file_added' | 'file_updated' | 'page_updated'
+export type AutomationAction = 'set_status' | 'set_priority' | 'set_due_today' | 'add_tag' | 'send_notification' | 'request_review'
 
 export interface AutomationRule {
   id: string
@@ -563,6 +565,16 @@ export interface AutomationRule {
 }
 
 export const automationApi = {
+  reviews: (projectId:string) =>
+    api.get<{id:string;createdAt:string;reviewedAt:string|null;rule:{name:string;trigger:AutomationTrigger};
+      page:{id:string;title:string}|null;attachment:{id:string;filename:string}|null}[]>(
+      `/projects/${projectId}/automations/reviews`).then(r=>r.data),
+  confirmReview: (projectId:string,id:string) =>
+    api.post(`/projects/${projectId}/automations/reviews/${id}/confirm`),
+
+  history: (projectId:string) =>
+    api.get<{id:string;action:'automation_applied'|'automation_skipped'|'automation_limit';newValue:string;createdAt:string;task:{id:string;title:string}}[]>(
+      `/projects/${projectId}/automations/history`).then(r=>r.data),
   list: (projectId: string) =>
     api.get<AutomationRule[]>(`/projects/${projectId}/automations`).then((r) => r.data),
   create: (projectId: string, data: Omit<AutomationRule, 'id' | 'projectId' | 'createdAt'>) =>
@@ -779,7 +791,7 @@ export const boardApi = {
 
 export interface SearchResult {
   id: string
-  type: 'page' | 'task' | 'note'
+  type: 'page' | 'task' | 'note' | 'file' | 'chat'
   title: string
   snippet?: string
   projectId?: string
@@ -791,6 +803,8 @@ export interface SearchResult {
 }
 
 export interface SearchResponse {
+  compared?: number
+  index?: {pending:number;unreadable:number}
   results: SearchResult[]
   query: string
   totalHits: number
@@ -826,6 +840,8 @@ export type LinkType = 'REFERENCE' | 'EMBED' | 'DEPENDS_ON' | 'BLOCKS' | 'RELATE
 // ─── Search API ───────────────────────────────────────────────────────────────
 
 export const searchApi = {
+  workspace:(data:{q:string;workspaceId:string;types?:string;semantic:boolean},signal:AbortSignal)=>
+    api.post<SearchResponse>('/search/workspace',data,{signal,timeout:data.semantic?35000:12000}).then(r=>r.data),
   search: (params: {
     q: string
     workspaceId?: string
@@ -886,6 +902,9 @@ export interface CalendarEvent {
 // ─── Calendar API ─────────────────────────────────────────────────────────────
 
 export const calendarApi = {
+  exception: (item:AgendaItem,skip:boolean)=>api.post('/calendar/exception',{
+    entityId:item.entityId,entityType:item.entityType,projectId:item.projectId,occurrenceAt:item.occurrenceAt,skip,
+  }),
   agenda: (params: { projectId?: string; workspaceId?: string; from: string; to: string; includeClosed?: boolean; timeZone?: string }) => api.get<AgendaResponse>('/calendar/agenda', { params }).then(r => r.data),
   list: (params: { projectId?: string; workspaceId?: string; from?: string; to?: string }) =>
     api.get<CalendarEvent[]>('/events', { params }).then((r) => r.data),
@@ -919,9 +938,9 @@ export const calendarApi = {
 export interface AgendaItem {
   id: string; kind: 'task' | 'event' | 'reminder'; entityId: string; entityType: 'task' | 'event'; projectId: string
   title: string; startAt: string; endAt: string | null; allDay: boolean; status?: TaskStatus; priority?: TaskPriority; timeZone: string
-  recurring: boolean; projected: boolean; project: { name: string; color: string | null }
+  occurrenceAt?: string; recurring: boolean; projected: boolean; project: { name: string; color: string | null }
 }
-export interface AgendaResponse { items: AgendaItem[]; truncated: boolean; from: string; to: string; generatedAt: string }
+export interface AgendaResponse { skipped?: AgendaItem[]; items: AgendaItem[]; truncated: boolean; from: string; to: string; generatedAt: string }
 
 // ─── Budget types ─────────────────────────────────────────────────────────────
 
@@ -1031,6 +1050,7 @@ export const noteApi = {
 // ─── Attachment / Upload API ──────────────────────────────────────────────────
 
 export interface Attachment {
+  pageId?: string | null
   id: string
   workspaceId: string
   projectId?: string | null
@@ -1049,12 +1069,13 @@ export const uploadApi = {
   upload: (
     file: File,
     workspaceId: string,
-    opts?: { projectId?: string; description?: string; isImportant?: boolean },
+    opts?: { projectId?: string; pageId?: string; description?: string; isImportant?: boolean },
   ): Promise<Attachment> => {
     const form = new FormData()
     form.append('file', file)
     const params = new URLSearchParams({ workspaceId })
     if (opts?.projectId) params.set('projectId', opts.projectId)
+    if (opts?.pageId) params.set('pageId', opts.pageId)
     if (opts?.description) params.set('description', opts.description)
     if (opts?.isImportant) params.set('isImportant', 'true')
     return api
@@ -1076,7 +1097,7 @@ export const uploadApi = {
   list: (opts: { workspaceId?: string; projectId?: string }) =>
     api.get<Attachment[]>('/attachments', { params: opts }).then((r) => r.data),
 
-  update: (id: string, data: { description?: string; isImportant?: boolean; projectId?: string | null }) =>
+  update: (id: string, data: { filename?: string; description?: string; isImportant?: boolean; projectId?: string | null; pageId?: string | null }) =>
     api.patch<Attachment>(`/attachments/${id}`, data).then((r) => r.data),
 
   getDownloadUrl: (id: string) =>
@@ -1181,7 +1202,7 @@ export const planApi = {
 /** Public instance flags, readable before login. `cloud` = our billed SaaS
  *  (mobile app shell + PWA install are cloud-only); false on self-hosted. */
 export const configApi = {
-  get: () => api.get<{ cloud: boolean; solo?: boolean }>('/config').then((r) => r.data),
+  get: () => api.get<{ cloud: boolean; solo?: boolean; needsOwner?: boolean }>('/config').then((r) => r.data),
 }
 
 export type IntegrationType = 'TELEGRAM' | 'VIBER' | 'SLACK' | 'DISCORD' | 'TWITTER' | 'EMAIL' | 'WEBHOOK'
@@ -1347,12 +1368,19 @@ export type ProjectTemplate =
   | 'custom'
 
 export interface AiContext {
+  recentMaterials?:string[]
+  officeSuggestions?:boolean
+  canvasId?: string
+  attachmentId?: string
+  attachmentName?: string
   workspaceId?: string
   projectId?: string
   pageId?: string
   projectName?: string
   pageName?: string
+  writingPreview?: boolean
   userLanguage?: 'ru' | 'en' | 'be'
+  projectResume?: boolean
   projectTemplate?: ProjectTemplate
   projectTemplateInstructions?: string
   scopeProjectId?: string
@@ -1365,16 +1393,24 @@ export type MemoryContext = { core?: string; recalled?: string; project?: string
 
 export const aiApi = {
   /** Открывает SSE-соединение и возвращает EventSource-совместимый ReadableStream */
+  stopChat: async (runId:string) => {
+    const res=await fetch('/api/v1/ai/chat/'+encodeURIComponent(runId)+'/stop',{
+      method:'POST',credentials:'include',headers:authFetchHeaders({}),
+    })
+    if(!res.ok)throw new Error('Stop failed')
+  },
   streamChat: async (
     messages: AiChatMessage[],
     context: AiContext,
     onChunk: (event: { type: string; text?: string; tool?: string; memory?: MemoryContext }) => void,
     signal?: AbortSignal,
+    conversationId?: string|null,
   ) => {
     const res = await fetch('/api/v1/ai/chat', {
       method: 'POST',
       headers: authFetchHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ messages, context }),
+      body: JSON.stringify({ messages, context,
+        [context.projectId ? 'projectConversationId' : 'workspaceConversationId']:conversationId }),
       credentials: 'include',
       signal,
     })
@@ -1507,6 +1543,7 @@ export interface ToolMeta {
   name: string
   description: string
   description_en: string
+  description_be?: string
   category: 'workspace' | 'research' | 'web' | 'analysis' | 'knowledge' | 'deep'
 }
 
@@ -1533,12 +1570,24 @@ export interface AiConversationMessage {
   createdAt: string
 }
 
+export interface BackgroundJob {
+  id:string
+  status:'queued'|'running'
+  attempts:number
+  steps:{name:string;status:string;goal?:string}[]
+  stopping:boolean
+  canStop:boolean
+}
+
 export interface AiConversationFull extends AiConversationSummary {
+  background?:BackgroundJob|null
   messages: AiConversationMessage[]
 }
 
 export const aiConversationApi = {
-  list: (params: { projectId?: string; workspaceId?: string }) =>
+  move: (id:string,workspaceId:string,projectId:string) =>
+    api.post('/ai/conversations/'+id+'/move',{workspaceId,projectId}),
+  list: (params: { projectId?: string; workspaceId?: string; scope?: 'general'; q?:string }) =>
     api.get<AiConversationSummary[]>('/ai/conversations', { params }).then((r) => r.data),
 
   get: (id: string) =>
@@ -1721,6 +1770,9 @@ export const aiTemplateApi = {
 // ─── Canvas API ───────────────────────────────────────────────────────────────
 
 export interface CanvasMeta {
+  projectId?: string|null
+  count?: number
+  preview?: {type:string;x:number;y:number}[]
   id: string
   name: string
   updatedAt: string
@@ -1765,9 +1817,9 @@ export const canvasApi = {
   list: (workspaceId: string) =>
     api.get<CanvasMeta[]>('/canvas', { params: { workspaceId } }).then((r) => r.data),
   getById: (id: string) => api.get<Canvas>(`/canvas/${id}`).then((r) => r.data),
-  create: (workspaceId: string, name?: string) =>
-    api.post<Canvas>('/canvas', { workspaceId, name }).then((r) => r.data),
-  update: (id: string, data: { name?: string; nodes?: CanvasNode[]; edges?: CanvasEdge[]; viewport?: CanvasViewport }) =>
+  create: (workspaceId: string, name?: string, snapshot?: Partial<Pick<Canvas,'projectId'|'nodes'|'edges'|'viewport'>>) =>
+    api.post<Canvas>('/canvas', { ...snapshot, workspaceId, name }).then((r) => r.data),
+  update: (id: string, data: { projectId?: string|null; expectedUpdatedAt?: string; name?: string; nodes?: CanvasNode[]; edges?: CanvasEdge[]; viewport?: CanvasViewport }) =>
     api.patch<Canvas>(`/canvas/${id}`, data).then((r) => r.data),
   delete: (id: string) => api.delete(`/canvas/${id}`),
 }

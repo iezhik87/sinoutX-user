@@ -1,3 +1,5 @@
+import { getIntlLocale } from '@/i18n/dateLocale'
+import { useLanguageStore } from '@/stores/languageStore'
 import { ReminderFields } from '@/components/common/ReminderFields'
 import { localDateTime, savedDate, browserTimeZone } from '@/lib/planning'
 import { useState, KeyboardEvent } from 'react'
@@ -23,6 +25,7 @@ interface TaskEditModalProps {
 export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) {
   const qc = useQueryClient()
   const t = useT()
+  const locale = getIntlLocale(useLanguageStore(s => s.language))
   const workspaceId = useWorkspaceStore((s) => s.currentWorkspaceId)
   const [title, setTitle] = useState(task.title)
   const [description, setDescription] = useState<Record<string, unknown> | null>(task.description)
@@ -212,7 +215,7 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
   return (
     <Modal open onClose={onClose} title={t.tasks.editTask} className="max-w-lg">
       <form onSubmit={(e) => { e.preventDefault(); save.mutate() }} className="space-y-4">
-        {save.isError && <p role="alert" className="text-sm text-red-400">{save.error instanceof Error ? save.error.message : 'Не удалось сохранить задачу'}</p>}
+        {save.isError && <p role="alert" className="text-sm text-red-400">{t.calendar.saveFailed}</p>}
         <textarea
           autoFocus
           value={title}
@@ -455,7 +458,7 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
                     <span className="text-[11px] text-slate-500 font-medium">{c.author} · </span>
                   )}
                   <span className="text-[11px] text-slate-600">
-                    {new Date(c.createdAt).toLocaleString()}
+                    {new Date(c.createdAt).toLocaleString(locale)}
                   </span>
                   <p className="text-sm text-slate-300 mt-0.5 whitespace-pre-wrap break-words">{c.text}</p>
                 </div>
@@ -530,7 +533,7 @@ export function TaskEditModal({ task, onClose, onDeleted }: TaskEditModalProps) 
               {activity.data?.map((a) => (
                 <div key={a.id} className="flex gap-2 text-[11px] text-slate-500">
                   <span className="text-slate-600 flex-shrink-0">
-                    {new Date(a.createdAt).toLocaleString()}
+                    {new Date(a.createdAt).toLocaleString(locale)}
                   </span>
                   <span>
                     <span className="text-slate-400">{t.tasks.activityActions[a.action] ?? a.action}</span>

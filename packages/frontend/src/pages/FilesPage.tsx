@@ -10,13 +10,13 @@ import { formatDistanceToNow } from 'date-fns'
 import { Header } from '@/components/layout/Header'
 import { useT } from '@/i18n'
 
-function formatBytes(bytes: number) {
+export function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
-function FileTypeIcon({ mime, filename }: { mime: string; filename: string }) {
+export function FileTypeIcon({ mime, filename }: { mime: string; filename: string }) {
   const ext = filename.split('.').pop()?.toLowerCase() ?? ''
   const s = 28
 
@@ -70,8 +70,8 @@ export function FilesPage({ projectId: initialProjectId }: { projectId?: string 
   const UNATTACHED = '__unattached__'
 
   const { data: files = [], isLoading } = useQuery({
-    queryKey: ['attachments', currentWorkspaceId],
-    queryFn: () => uploadApi.list({ workspaceId: currentWorkspaceId! }),
+    queryKey: ['attachments', currentWorkspaceId, initialProjectId ?? null],
+    queryFn: () => uploadApi.list({ workspaceId: currentWorkspaceId!, projectId: initialProjectId }),
     enabled: !!currentWorkspaceId,
   })
 
@@ -86,21 +86,21 @@ export function FilesPage({ projectId: initialProjectId }: { projectId?: string 
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => uploadApi.delete(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['attachments', currentWorkspaceId] }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['attachments'] }),
   })
 
   const attachMutation = useMutation({
     mutationFn: ({ id, projectId }: { id: string; projectId: string | null }) =>
       uploadApi.update(id, { projectId }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['attachments', currentWorkspaceId] }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['attachments'] }),
   })
 
   async function uploadFile(file: File) {
     if (!currentWorkspaceId) return
     setUploading(true)
     try {
-      await uploadApi.upload(file, currentWorkspaceId)
-      qc.invalidateQueries({ queryKey: ['attachments', currentWorkspaceId] })
+      await uploadApi.upload(file, currentWorkspaceId, initialProjectId ? {projectId:initialProjectId} : undefined)
+      qc.invalidateQueries({ queryKey: ['attachments'] })
     } finally {
       setUploading(false)
     }
@@ -118,7 +118,7 @@ export function FilesPage({ projectId: initialProjectId }: { projectId?: string 
     setDragOver(false)
     const file = e.dataTransfer.files[0]
     if (file) await uploadFile(file)
-  }, [currentWorkspaceId]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [currentWorkspaceId, initialProjectId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const unattachedCount = files.filter((f) => !f.projectId).length
 
@@ -173,7 +173,7 @@ export function FilesPage({ projectId: initialProjectId }: { projectId?: string 
         await uploadApi.delete(id)
       }
       setSelected(new Set())
-      qc.invalidateQueries({ queryKey: ['attachments', currentWorkspaceId] })
+      qc.invalidateQueries({ queryKey: ['attachments'] })
     } finally {
       setBulkDeleting(false)
     }
@@ -185,7 +185,7 @@ export function FilesPage({ projectId: initialProjectId }: { projectId?: string 
     <div className="flex flex-col h-full">
       {viewingFile && <FileViewer file={viewingFile} onClose={() => setViewingFile(null)} />}
       <Header
-        title={t.sidebar.files}
+        title={initialProjectId?t.projectViews.sources+' · '+files.length:t.sidebar.files}
         actions={
           <div className="flex items-center gap-2">
             <input ref={fileInputRef} type="file" className="hidden" onChange={handleFileChange} />
@@ -216,7 +216,7 @@ export function FilesPage({ projectId: initialProjectId }: { projectId?: string 
         <div className="max-w-5xl mx-auto">
 
           {/* Title + stats */}
-          <div className="flex items-center justify-between mb-6">
+          {!initialProjectId&&<div className="flex items-center justify-between mb-6">
             <div>
               <h1 className="text-xl font-semibold" style={{ color: 'var(--text-heading)' }}>
                 {t.sidebar.files}
@@ -225,7 +225,7 @@ export function FilesPage({ projectId: initialProjectId }: { projectId?: string 
                 {files.length} {t.settings.files.description}
               </p>
             </div>
-          </div>
+          </div>}
 
           {/* Toolbar: search + sort */}
           <div className="flex items-center gap-2 mb-3">
@@ -269,7 +269,7 @@ export function FilesPage({ projectId: initialProjectId }: { projectId?: string 
           </div>
 
           {/* Project filter chips */}
-          {(projectsWithFiles.length > 0 || unattachedCount > 0) && (
+          {!initialProjectId && (projectsWithFiles.length > 0 || unattachedCount > 0) && (
             <div className="flex items-center gap-1.5 flex-wrap mb-4">
               <button
                 onClick={() => setFilterProject(null)}

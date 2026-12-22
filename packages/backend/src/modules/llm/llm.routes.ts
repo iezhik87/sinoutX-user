@@ -19,7 +19,7 @@ import { emptyUsage, addUsage, parseOpenAIUsage, recordUsage, type TokenUsage } 
 import { providerBaseUrl, openRouterPriceCap } from '../ai/ai.service.js'
 import type { AISettings } from '../ai/ai.service.js'
 import { streamAnthropicAsOpenAI, usageChunk, type OAIRequest } from './anthropic-bridge.js'
-import { modelTiers, resolveAutoModel, resolveWorkerModel, availableDelegationRoles, RoutingError } from './model-routing.js'
+import { modelTiers, resolveAutoModel, resolveWorkerModel, pinManualModel, availableDelegationRoles, RoutingError } from './model-routing.js'
 import { isPriceCapRejection, PriceCapError, priceCapErrorBody } from '../../lib/openRouterPolicy.js'
 import { config } from '../../config/index.js'
 import { codeBillingModeSchema, codeBillingState } from '../../lib/codeBilling.js'
@@ -50,6 +50,15 @@ const bodySchema = z.object({
 
 /** OpenAI's error shape — what every compatible client knows how to read. */
 function fail(reply: FastifyReply, status: number, message: string, code?: string) {
+  const lang=reply.request.headers['x-lang']
+  if(lang==='en'||lang==='be'){
+    const translations:Record<string,[string,string]>={
+      model_route_changed:['The model or role changed. Start a new turn.','Мадэль або роля змянілася. Пачніце новы ход.'],
+      model_route_expired:['The route expired. Start a new turn.','Тэрмін дзеяння маршруту скончыўся. Пачніце новы ход.'],
+      routing_unavailable:['Routing is temporarily unavailable. Retry with the same routing key.','Маршрутызацыя часова недаступная. Паўтарыце запыт з тым жа ключом маршруту.'],
+    }
+    if(code&&Object.hasOwn(translations,code))message=translations[code][lang==='en'?0:1]
+  }
   return reply.status(status).send({ error: { message, type: status === 402 ? 'insufficient_quota' : 'invalid_request_error', code: code ?? null } })
 }
 
@@ -171,6 +180,15 @@ export async function llmRoutes(app: FastifyInstance, prisma: PrismaClient) {
     let resolvedTier = auto ? 'medium' : body.model_tier ?? 'medium'
     let routingFallback: string | undefined
     let routingFailureReason: string | undefined
+    if (slot && !body.worker_role && body.routing_key && body.model_tier && body.model_tier !== 'auto') {
+      try {
+        await pinManualModel({userId,apiKeyId:req.authApiKeyId!,scope:req.authWorkspaceScope,
+          routingKey:body.routing_key,tier:body.model_tier,initial:body.messages.at(-1)?.role==='user'},slot)
+      } catch(e) {
+        if(e instanceof RoutingError)return fail(reply,e.status,e.message,e.code)
+        return fail(reply,503,'Хранилище маршрутов временно недоступно.','routing_unavailable')
+      }
+    }
     if (body.worker_role) {
       try {
         slot = await resolveWorkerModel({ userId, apiKeyId: req.authApiKeyId!, scope: req.authWorkspaceScope, routingKey: body.routing_key!, role: body.worker_role, initial: body.messages.at(-1)?.role === 'user' })

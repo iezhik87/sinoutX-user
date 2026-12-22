@@ -7,6 +7,7 @@ import { PRIORITY_CONFIG, STATUS_CONFIG } from './TaskCard'
 import { TaskTagPicker } from './TaskTagPicker'
 import { TaskDescriptionEditor } from './TaskDescriptionEditor'
 import { useT } from '@/i18n'
+import { browserTimeZone } from '@/lib/planning'
 import { cn } from '@/lib/utils'
 
 interface CreateTaskModalProps {
@@ -56,7 +57,7 @@ export function CreateTaskModal({ open, onClose, projectId, boardId, boardColumn
         startDate: startDate ? new Date(startDate).toISOString() : null,
         dueDate: dueDate ? new Date(dueDate).toISOString() : null,
         boardId: boardId ?? null, boardColumnId: boardColumnId ?? null,
-        reminderAt, isRecurring: !!recurrenceRule, recurrenceRule: recurrenceRule || null,
+        reminderAt, timeZone: browserTimeZone(), isRecurring: !!recurrenceRule, recurrenceRule: recurrenceRule || null,
         tagIds,
       })
     },

@@ -9,15 +9,17 @@
 // Cached in memory because `effectiveStorageMb` is on the upload path and must
 // stay synchronous; the cache is primed at boot and rewritten whenever an admin
 // flips the switch, so it cannot drift.
+import { isSoloEdition } from './edition.js'
 import type { PrismaClient } from '@prisma/client'
 import { config } from '../config/index.js'
 
 let enabled: boolean = config.DEPLOYMENT_MODE === 'cloud'
 
-export const isBillingEnabled = (): boolean => enabled
+export const isBillingEnabled = (): boolean => !isSoloEdition() && enabled
 
 /** Called at startup, before the first request touches a quota. */
 export async function primeBillingMode(prisma: PrismaClient): Promise<boolean> {
+  if (isSoloEdition()) return false
   try {
     const s = await prisma.appSettings.findUnique({
       where: { id: 'singleton' },
@@ -33,6 +35,7 @@ export async function primeBillingMode(prisma: PrismaClient): Promise<boolean> {
 
 /** Called by the admin route right after the setting is written. */
 export function setBillingMode(value: boolean | null): void {
+  if (isSoloEdition()) return
   enabled = value ?? config.DEPLOYMENT_MODE === 'cloud'
   console.log(`[billing] charging users: ${enabled ? 'on' : 'off'}`)
 }

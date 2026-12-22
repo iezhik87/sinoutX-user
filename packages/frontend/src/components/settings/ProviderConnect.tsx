@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react'
 import { ModelFilterControls } from './ModelFilterControls'
-import { emptyModelFilters, matchesModelFilters, compareModelPrice, type FilterableModel } from '@/lib/modelFilters'
+import { emptyModelFilters, filterCatalog, compareModelPrice, type FilterableModel } from '@/lib/modelFilters'
 import { taskBenchmark, compareBenchmark } from '@/lib/modelBenchmarks'
 import { cn } from '@/lib/utils'
 import { useT } from '@/i18n/useT'
@@ -95,7 +95,7 @@ export function ProviderConnect({
   const canFilter = modelCatalog !== undefined && provider === 'openrouter'
   const metadata = new Map(modelCatalog?.map((m) => [m.id, m]))
   const info = (id: string): FilterableModel => metadata.get(id) ?? { id, tags: [], contextLength: 0, promptPer1M: null, completionPer1M: null }
-  const visibleModels = canFilter ? models.filter((m) => (!search.trim() || `${m.id} ${m.label}`.toLowerCase().includes(search.trim().toLowerCase())) && matchesModelFilters(info(m.id), filters)).sort((a, b) => {
+  const visibleModels = canFilter ? filterCatalog(models.filter((m) => !search.trim() || `${m.id} ${m.label}`.toLowerCase().includes(search.trim().toLowerCase())), filters, m=>info(m.id)).sort((a, b) => {
     if (modelSort === 'name') return a.label.localeCompare(b.label)
     if (modelSort === 'quality') return compareBenchmark(info(a.id), info(b.id), filters.benchmarkTask)
     return compareModelPrice(info(a.id), info(b.id), modelSort.startsWith('input') ? 'prompt' : modelSort.startsWith('output') ? 'completion' : 'blended', modelSort.endsWith('Desc'))

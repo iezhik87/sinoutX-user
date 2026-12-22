@@ -40,30 +40,34 @@ interface Scoped {
  * быть вставлен раньше родителя.
  */
 export const SCOPED: Scoped[] = [
-  { model: 'Project',           where: (w) => ({ workspaceId: w }) },
-  { model: 'Board',             where: (w) => ({ project: { workspaceId: w } }) },
-  { model: 'Page',              where: (w) => ({ project: { workspaceId: w } }), selfRefs: ['parentPageId'] },
-  { model: 'PageVersion',       where: (w) => ({ page: { project: { workspaceId: w } } }) },
-  { model: 'Task',              where: (w) => ({ project: { workspaceId: w } }), selfRefs: ['parentTaskId'] },
+  { model: 'Project',           where: (w) => ({ workspaceId: w, trashedAt:null }) },
+  { model: 'ProjectBrief',      where: (w) => ({ project: { workspaceId: w, trashedAt:null } }) },
+  { model: 'ProjectDecision',   where: (w) => ({ project: { workspaceId: w, trashedAt:null } }) },
+  { model: 'Board',             where: (w) => ({ project: { workspaceId: w, trashedAt:null } }) },
+  { model: 'Page',              where: (w) => ({ project: { workspaceId: w, trashedAt:null } }), selfRefs: ['parentPageId'] },
+  { model: 'PageVersion',       where: (w) => ({ page: { project: { workspaceId: w, trashedAt:null } } }) },
+  { model: 'Task',              where: (w) => ({ project: { workspaceId: w, trashedAt:null } }), selfRefs: ['parentTaskId'] },
   { model: 'Tag',               where: (w) => ({ workspaceId: w }) },
-  { model: 'TaskTag',           where: (w) => ({ task: { project: { workspaceId: w } } }) },
-  { model: 'TaskActivity',      where: (w) => ({ task: { project: { workspaceId: w } } }) },
-  { model: 'TimeEntry',         where: (w) => ({ task: { project: { workspaceId: w } } }) },
-  { model: 'Comment',           where: (w) => ({ OR: [{ task: { project: { workspaceId: w } } }, { page: { project: { workspaceId: w } } }] }), selfRefs: ['parentId'] },
-  { model: 'CustomField',       where: (w) => ({ project: { workspaceId: w } }) },
-  { model: 'CustomFieldValue',  where: (w) => ({ customField: { project: { workspaceId: w } } }) },
-  { model: 'Note',              where: (w) => ({ workspaceId: w }) },
-  { model: 'CalendarEvent',     where: (w) => ({ project: { workspaceId: w } }) },
-  { model: 'BudgetEntry',       where: (w) => ({ project: { workspaceId: w } }) },
+  { model: 'TaskTag',           where: (w) => ({ task: { project: { workspaceId: w, trashedAt:null } } }) },
+  { model: 'TaskActivity',      where: (w) => ({ task: { project: { workspaceId: w, trashedAt:null } } }) },
+  { model: 'TimeEntry',         where: (w) => ({ task: { project: { workspaceId: w, trashedAt:null } } }) },
+  { model: 'Comment',           where: (w) => ({ OR: [{ task: { project: { workspaceId: w, trashedAt:null } } }, { page: { project: { workspaceId: w, trashedAt:null } } }] }), selfRefs: ['parentId'] },
+  { model: 'CustomField',       where: (w) => ({ project: { workspaceId: w, trashedAt:null } }) },
+  { model: 'CustomFieldValue',  where: (w) => ({ customField: { project: { workspaceId: w, trashedAt:null } } }) },
+  { model: 'Note',              where: (w) => ({ workspaceId: w, OR:[{projectId:null},{project:{trashedAt:null}}] }) },
+  { model: 'CalendarEvent',     where: (w) => ({ project: { workspaceId: w, trashedAt:null } }) },
+  { model: 'BudgetEntry',       where: (w) => ({ project: { workspaceId: w, trashedAt:null } }) },
   { model: 'Attachment',        where: (w) => ({ workspaceId: w }) },
   { model: 'Link',              where: (w) => ({ workspaceId: w }) },
   { model: 'Integration',       where: (w) => ({ workspaceId: w }) },
-  { model: 'Canvas',            where: (w) => ({ workspaceId: w }) },
+  { model: 'Canvas',            where: (w) => ({ workspaceId: w, OR:[{projectId:null},{project:{trashedAt:null}}] }) },
   // Модули: реестры, их записи и представления. Именно этого в архиве и не было.
-  { model: 'Collection',        where: (w) => ({ project: { workspaceId: w } }) },
-  { model: 'CollectionRecord',  where: (w) => ({ collection: { project: { workspaceId: w } } }) },
-  { model: 'CollectionView',    where: (w) => ({ collection: { project: { workspaceId: w } } }) },
-  { model: 'AutomationRule',    where: (w) => ({ project: { workspaceId: w } }) },
+  { model: 'Collection',        where: (w) => ({ project: { workspaceId: w, trashedAt:null } }) },
+  { model: 'CollectionRecord',  where: (w) => ({ collection: { project: { workspaceId: w, trashedAt:null } } }) },
+  { model: 'MemoryRevision',    where: (w) => ({ record: { collection: { project: { workspaceId: w, trashedAt:null } } } }) },
+  { model: 'CollectionView',    where: (w) => ({ collection: { project: { workspaceId: w, trashedAt:null } } }) },
+  { model: 'OfficeRevision',    where: (w) => ({ attachment: { workspaceId: w } }) },
+  { model: 'AutomationRule',    where: (w) => ({ project: { workspaceId: w, trashedAt:null } }) },
   // Личный рост.
   { model: 'Habit',             where: (w) => ({ workspaceId: w }) },
   { model: 'HabitEntry',        where: (w) => ({ habit: { workspaceId: w } }) },
@@ -72,12 +76,12 @@ export const SCOPED: Scoped[] = [
   // Дневник привязан к человеку, а не к пространству. В однопространственной
   // модели это одно и то же лицо — владелец. Без владельца выборка пуста.
   { model: 'JournalEntry',      where: (_w, owner) => (owner ? { userId: owner } : { userId: { in: [] } }), userRefs: ['userId'] },
-  { model: 'AiConversation',    where: (w) => ({ workspaceId: w }) },
-  { model: 'AiMessage',         where: (w) => ({ conversation: { workspaceId: w } }) },
+  { model: 'AiConversation',    where: (w) => ({ workspaceId: w, OR:[{projectId:null},{project:{trashedAt:null}}] }) },
+  { model: 'AiMessage',         where: (w) => ({ conversation: { workspaceId: w, OR:[{projectId:null},{project:{trashedAt:null}}] } }) },
   { model: 'AiProjectTemplate', where: (w) => ({ workspaceId: w }) },
   // Кому открыт доступ к проектам. На чужом инстансе этих людей нет — такие
   // строки отбрасываются при восстановлении.
-  { model: 'ProjectMember',     where: (w) => ({ project: { workspaceId: w } }), userRefs: ['userId'] },
+  { model: 'ProjectMember',     where: (w) => ({ project: { workspaceId: w, trashedAt:null } }), userRefs: ['userId'] },
 ]
 
 /**
@@ -86,12 +90,18 @@ export const SCOPED: Scoped[] = [
  * «забыли».
  */
 export const EXCLUDED: Record<string, string> = {
+  FileSearchText: 'Rebuilt from attachment contents after restore.',
+  DeletedFile: 'Temporary recycle bin. Never import storage deletion jobs from a portable backup.',
   Workspace: 'сам воркспейс пишется отдельно, до всего остального',
   User: 'люди принадлежат инстансу, а не пространству',
   WorkspaceMember: 'доступ к инстансу; восстанавливающий подключается сам',
   Invite: 'приглашение — это живой доступ, а не данные',
   ApiKey: 'секретный материал; восстановление выдало бы работающие ключи',
   AuditLog: 'журнал безопасности инстанса; перенос подделал бы историю',
+  CodeBudgetBucket: 'учёт лимитов пользователя на инстансе',
+  CodeBudgetReservation: 'резервы лимитов принадлежат инстансу',
+  AutomationReview: 'Version-bound queue tokens and confirmations cannot be replayed against existing documents on import. AutomationRule is portable.',
+  AiJob: 'Runtime jobs and leases must never replay when a workspace is imported.',
   AiUsage: 'счётчик расхода; перенос исказил бы деньги',
   WalletTransaction: 'деньги',
   Notification: 'временное, теряет смысл вне момента',
@@ -191,6 +201,7 @@ export async function importWorkspace(
     // Ссылки на собственную таблицу гасим — проставим, когда все строки лягут.
     const pending: { id: unknown; patch: Record<string, unknown> }[] = []
     const data = usable.map((r) => {
+      if (s.model==='Project')return {...r,trashedAt:null,previousStatus:null}
       if (!s.selfRefs) return r
       const copy = { ...r }
       const patch: Record<string, unknown> = {}

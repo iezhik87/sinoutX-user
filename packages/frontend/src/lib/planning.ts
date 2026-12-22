@@ -6,8 +6,4 @@ export function localDateTime(value?: string | null): string {
 export function savedDate(value: string, original?: string | null) {
   return value === localDateTime(original) ? original ?? null : value ? new Date(value).toISOString() : null
 }
-export const recurrenceOptions = [
-  ['', 'Не повторять'], ['daily', 'Ежедневно'], ['weekdays', 'По будням'], ['weekly', 'Каждую неделю'],
-  ['biweekly', 'Каждые две недели'], ['monthly', 'Каждый месяц'], ['yearly', 'Каждый год'],
-]
 export const browserTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone

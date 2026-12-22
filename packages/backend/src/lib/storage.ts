@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { Client as MinioClient } from 'minio'
 import { config } from '../config/index.js'
 import { isActiveMime } from './mime.js'
@@ -19,7 +20,26 @@ export function isCodeImportStoragePath(key: string) {
   return key.startsWith(CODE_IMPORT_PREFIX)
 }
 
-function bucketFor(key: string) {
+export const OFFICE_BUCKET = 'sinoutx-office-private'
+export function isOfficeKey(key: string) { return key.startsWith('office-documents/') }
+
+export async function ensureOfficeBucket() {
+  if (OFFICE_BUCKET === BUCKET) throw new Error('Office storage must be private')
+  if (!await minio.bucketExists(OFFICE_BUCKET)) {
+    try { await minio.makeBucket(OFFICE_BUCKET, 'us-east-1') }
+    catch (err) { if (!await minio.bucketExists(OFFICE_BUCKET)) throw err }
+  }
+}
+
+export async function putOfficeFile(buffer: Buffer, ext: string, mime: string) {
+  await ensureOfficeBucket()
+  const key = 'office-documents/' + randomUUID() + '.' + ext
+  await minio.putObject(OFFICE_BUCKET, key, buffer, buffer.length, {'Content-Type':mime})
+  return key
+}
+
+export function bucketFor(key: string) {
+  if (isOfficeKey(key)) return OFFICE_BUCKET
   return isCodeImportStoragePath(key) ? CODE_IMPORT_BUCKET : BUCKET
 }
 
@@ -77,7 +97,8 @@ export async function uploadFile(
 ): Promise<string> {
   // A file the browser would execute (HTML, SVG, XML, scripts) is stored as a
   // download: opened straight from /uploads/ it would run as the app itself.
-  await minio.putObject(BUCKET, key, buffer, size, {
+  if (isOfficeKey(key)) await ensureOfficeBucket()
+  await minio.putObject(isOfficeKey(key) ? OFFICE_BUCKET : BUCKET, key, buffer, size, {
     'Content-Type': mimeType,
     ...(isActiveMime(mimeType) ? { 'Content-Disposition': 'attachment' } : {}),
   })

@@ -24,7 +24,9 @@ async function main() {
     requests.push(body)
     const round = requests.length
     const finalRound = scenario === 'hard' ? 17 : scenario === 'partial' || scenario === 'recover' ? 6 : 5
-    const finishing = round === finalRound
+    const template = scenario.startsWith('template')
+    const planning = scenario === 'plan'
+    const finishing = scenario === 'silent' ? round >= 2 : template ? round >= 2 : planning ? round >= 3 : round === finalRound
     if ((scenario === 'recover' && round === 1) || (scenario === 'final_error' && finishing)) {
       res.writeHead(400, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: scenario === 'recover' ? 'input stream error' : 'Final model unavailable' } }))
@@ -32,10 +34,12 @@ async function main() {
     }
     // On finalization deliberately ignore the missing tool definitions, too.
     const malicious = finishing && (scenario === 'hard' || scenario === 'repeat')
-    const name = malicious ? 'create_task' : scenario === 'hard' ? 'list_projects' : 'web_search'
-    const input = malicious ? { title: 'MUST NOT BE CREATED' } : scenario === 'hard' ? {} : { query: scenario === 'repeat' ? 'same query' : `query ${round}` }
+    const name = scenario === 'silent' ? 'list_projects' : template ? 'create_page' : planning ? (round === 1 ? 'plan_work' : 'create_task') : malicious ? 'create_task' : scenario === 'hard' ? 'list_projects' : 'web_search'
+    const input = template ? { projectId: 'p1', title: 'Intro' } : planning ? (round === 1 ?
+      { steps: [{ tool: 'create_task', goal: 'Подготовить задачу' }, { tool: 'list_projects', goal: 'Получить проекты' }] } :
+      { title: 'Denied', projectId: 'denied' }) : malicious ? { title: 'MUST NOT BE CREATED' } : scenario === 'hard' ? {} : { query: scenario === 'repeat' ? 'same query' : `query ${round}` }
     const tool = !finishing || malicious
-    const text = finishing && !tool ? 'Итог: точный расчёт пока не подтверждён; нужны недостающие исходные данные.' : ''
+    const text = scenario === 'silent' && round === 2 ? '' : finishing && !tool ? 'Итог: точный расчёт пока не подтверждён; нужны недостающие исходные данные.' : ''
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     const write = (data: unknown, event?: string) => res.write(`${event ? `event: ${event}\n` : ''}data: ${JSON.stringify(data)}\n\n`)
     if (req.url?.includes('/messages')) {
@@ -77,7 +81,8 @@ async function main() {
       user: { findUnique: async () => null },
       workspaceMember: { findFirst: async () => null },
       workspace: { findUnique: async () => ({ settings: { ai: { provider, enabledTools: ['web_search', 'list_projects'], providers: { [provider]: { model: 'fake', apiKey: 'test-key', baseUrl } } } } }) },
-      project: { findFirst: async () => null, findMany: async () => [], create: async () => ({ id: 'inbox' }) },
+      page: { findFirst: async () => null, create: async () => scenario === 'template_error' ? { error: 'page failed' } : { id: 'page' } },
+      project: { findUnique: async () => null, findFirst: async () => null, findMany: async () => [], create: async () => ({ id: 'inbox' }) },
       task: { create: async () => { taskWrites++; return { id: 'bad' } } },
       aiUsage: { create: async () => ({}) },
     }
@@ -111,8 +116,8 @@ async function main() {
     // pass may offer task creation unless the caller explicitly enabled it.
     provider = 'custom'
     const originalWorkspace = prisma.workspace.findUnique
-    prisma.workspace.findUnique = async () => ({ settings: { ai: { provider, enabledTools: ['list_projects', 'create_task', 'create_tasks_batch'], providers: { custom: { model: 'fake', apiKey: 'test-key', baseUrl } } } } })
-    scenario = 'hard'
+    prisma.workspace.findUnique = async () => ({ settings: { ai: { provider, enabledTools: ['list_projects', 'create_task', 'create_tasks_batch', 'create_page'], providers: { custom: { model: 'fake', apiKey: 'test-key', baseUrl } } } } })
+    scenario = 'template'
     for (const flag of [undefined, false, true]) {
       requests = []
       for await (const _ of streamChat([{ role: 'user', content: 'Создай проект' }], { workspaceId: 'ws', projectTemplate: 'basic', genTasks: flag }, prisma)) {}
@@ -123,6 +128,33 @@ async function main() {
         assert.equal(offered.some(names => names.includes(tool)), flag === true)
       }
       assert.equal(taskWrites, 0)
+    }
+    for (provider of ['custom', 'anthropic']) {
+      prisma.workspace.findUnique = async () => ({ settings: { ai: { provider, enabledTools: ['list_projects', 'create_task', 'create_page'], providers: { [provider]: { model: 'fake', apiKey: 'test-key', baseUrl } } } } })
+      scenario = 'silent'; requests = []
+      let recovered = ''
+      for await (const event of streamChat([{ role: 'user', content: 'Покажи проекты' }], { workspaceId: 'ws' }, prisma)) recovered += event
+      assert.equal(requests.length, 3)
+      assert.equal(requests.at(-1).tools?.length ?? 0, 0)
+      assert.match(recovered, /Итог:/)
+      scenario = 'template_error'; requests = []
+      let output = ''
+      for await (const event of streamChat([{ role: 'user', content: 'Создай проект' }], { workspaceId: 'ws', projectTemplate: 'basic', genTasks: true }, prisma)) output += event
+      assert.equal(requests.length, 2)
+      assert.match(output, /Дополнения проекта пропущены/)
+      assert.doesNotMatch(output, /"type":"tool_done"/)
+      assert.equal(output.match(/"type":"done"/g)?.length, 1)
+      scenario = 'plan'; requests = []; output = ''
+      for await (const event of streamChat([{ role: 'user', content: 'Создай задачу и покажи проекты' }], { workspaceId: 'ws' }, prisma)) output += event
+      assert.match(output, /"type":"tool_done","tool":"plan_work"/)
+      assert.match(output, /"type":"tool_error","tool":"create_task","text":"Нет доступа/)
+      assert.doesNotMatch(output, /"type":"tool_done","tool":"create_task"/)
+      assert.match(output, /Без подтверждения — Подготовить задачу/)
+      assert.equal(taskWrites, 0)
+      const prompt = provider === 'anthropic' ? requests[2].system : requests[2].messages[0].content
+      assert.match(prompt, /"planCallsObserved":\[false,false\]/)
+      assert.doesNotMatch(prompt, /Подготовить задачу/)
+      console.log('PASS ' + provider + ' planning, failed operation, no extras after failed page creation')
     }
     prisma.workspace.findUnique = originalWorkspace
     console.log('PASS template task creation requires explicit opt-in')

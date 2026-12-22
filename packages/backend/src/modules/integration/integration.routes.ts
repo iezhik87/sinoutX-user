@@ -1,4 +1,4 @@
-import { taskMenu, taskDate, type Section } from './telegram-task-menu.js'
+import { taskMenu, taskDate, taskLanguage, taskLabels, telegramCommandMenus, isTaskListCommand, type Section } from './telegram-task-menu.js'
 import { validTimeZone } from '../../lib/planning.js'
 import { TaskService } from '../task/task.service.js'
 import type { FastifyInstance } from 'fastify'
@@ -143,6 +143,7 @@ async function ensureAgentProject(
 // Live "what the bot is doing now" labels, keyed by tool name (from streamChat's
 // tool_start events). Shown on the placeholder while the agent works.
 const STEP_LABELS: Record<string, { ru: string; en: string; be: string }> = {
+  plan_work: { ru: 'Планирую работу', en: 'Planning work', be: 'Планую працу' },
   list_tasks:         { ru: '🔍 Смотрю задачи',       en: '🔍 Checking tasks',      be: '🔍 Гляджу задачы' },
   create_task:        { ru: '✍️ Создаю задачу',       en: '✍️ Creating a task',     be: '✍️ Ствараю задачу' },
   create_tasks_batch: { ru: '✍️ Создаю задачи',       en: '✍️ Creating tasks',      be: '✍️ Ствараю задачы' },
@@ -1013,13 +1014,9 @@ export async function integrationRoutes(app: FastifyInstance, prisma: PrismaClie
       if (!tg?.ok) return reply.status(400).send({ error: `Telegram rejected the bot token / webhook: ${tg?.description ?? 'unknown error'}` })
 
       // Register the "/" command menu (best-effort — don't fail the connect on it).
-      void tgApi(botToken, 'setMyCommands', { commands: [
-        { command: 'tasks',   description: '📋 Мои задачи' },
-        { command: 'today',   description: '📅 Сегодня: задачи и события' },
-        { command: 'balance', description: '💰 Баланс счетов' },
-        { command: 'new',     description: '🆕 Новый диалог (сбросить контекст)' },
-        { command: 'help',    description: 'ℹ️ Помощь' },
-      ] }).catch(() => {})
+      for (const menu of telegramCommandMenus) {
+        void tgApi(botToken, 'setMyCommands', menu).catch(() => {})
+      }
 
       // Keep chatId across reconnects; effective token + new secret win.
       const merged = { ...prevCfg, ...body.config, botToken, secret }
@@ -1092,38 +1089,52 @@ export async function integrationRoutes(app: FastifyInstance, prisma: PrismaClie
       const cbChat = (cbMsg?.chat as Record<string, unknown> | undefined)?.id as number | undefined
       const cbMsgId = cbMsg?.message_id as number | undefined
       const list = /^tl:(now|next|later):(\d{1,8})(?::([a-zA-Z0-9_-]{1,36}))?$/.exec(data)
+      const lang = taskLanguage(cb.from)
+      const labels = taskLabels[lang]
+      const m = data.match(/^t:([dsx]):(.+)$/)
+      if ((list || m) && (!cbChat || !cbMsgId || String(cfg.chatId) !== String(cbChat))) {
+        if (tgBotToken) await tgApi(tgBotToken, 'answerCallbackQuery', { callback_query_id: cb.id, text: labels.wrongChat })
+        return reply.send({ ok: true })
+      }
       if (list && tgBotToken) {
-        if (!cbChat || !cbMsgId || String(cfg.chatId) !== String(cbChat)) {
-          await tgApi(tgBotToken, 'answerCallbackQuery', { callback_query_id: cb.id, text: 'Список недоступен в этом чате' })
-          return reply.send({ ok: true })
-        }
         const tz = (await getAISettings(workspaceId, prisma)).timezone
         let notice: string | undefined
         if (list[3]) {
           try {
             const { task, nextDue } = await new TaskService(prisma).completeOpen(list[3], workspaceId)
-            notice = '✅ Закрыто: ' + task.title.slice(0, 130)
-            if (nextDue) notice += '. Следующий срок: ' + taskDate(nextDue, tz && validTimeZone(tz) ? tz : 'UTC')
+            notice = labels.done + ': ' + task.title.slice(0, 130)
+            if (nextDue) notice += '. ' + labels.due + ': ' + taskDate(nextDue, tz && validTimeZone(tz) ? tz : 'UTC', lang)
           } catch (err) {
             if ((err as { statusCode?: number }).statusCode !== 409) throw err
-            notice = 'Задача уже закрыта или недоступна.'
+            notice = labels.unavailable
           }
         }
         await tgApi(tgBotToken, 'answerCallbackQuery', { callback_query_id: cb.id, text: notice?.slice(0, 180) })
-        const menu = await taskMenu(prisma, workspaceId, list[1] as Section, Number(list[2]), tz, notice)
+        const menu = await taskMenu(prisma, workspaceId, list[1] as Section, Number(list[2]), tz, notice, lang)
         const edited = await tgApi(tgBotToken, 'editMessageText', { chat_id: cbChat, message_id: cbMsgId, ...menu })
         if (!edited?.ok && notice) await tgApi(tgBotToken, 'sendMessage', { chat_id: cbChat, ...menu })
         return reply.send({ ok: true })
       }
-      const m = data.match(/^t:([dsx]):(.+)$/)
       let toast = 'OK'
       if (m) {
         const [, act, tid] = m
-        const task = await prisma.task.findFirst({ where: { id: tid, isDeleted: false, project: { workspaceId } }, select: { id: true, dueDate: true } })
-        if (!task) toast = 'Задача не найдена'
-        else if (act === 'd') { await new TaskService(prisma).update(tid, { status: 'DONE' }); toast = '✅ Закрыто' }
-        else if (act === 'x') { await new TaskService(prisma).delete(tid); toast = '🗑 Удалено' }
-        else if (act === 's') { const base = task.dueDate ?? new Date(); await new TaskService(prisma).update(tid, task.dueDate ? { moveDays: 1 } : { dueDate: new Date(base.getTime() + 86_400_000).toISOString() }); toast = '🕑 Срок +1 день' }
+        const task = await prisma.task.findFirst({ where: { id: tid, isDeleted: false, status: { notIn: ['DONE', 'CANCELLED'] }, project: { workspaceId, trashedAt: null } }, select: { id: true, dueDate: true } })
+        if (!task) toast = labels.unavailable
+        else if (act === 'd') {
+          try {
+            const { nextDue } = await new TaskService(prisma).completeOpen(tid, workspaceId)
+            toast = labels.done
+            if (nextDue) {
+              const tz = (await getAISettings(workspaceId, prisma)).timezone
+              toast += '. ' + labels.due + ': ' + taskDate(nextDue, tz && validTimeZone(tz) ? tz : 'UTC', lang)
+            }
+          } catch (err) {
+            if ((err as { statusCode?: number }).statusCode !== 409) throw err
+            toast = labels.unavailable
+          }
+        }
+        else if (act === 'x') { await new TaskService(prisma).delete(tid); toast = labels.deleted }
+        else if (act === 's') { const base = task.dueDate ?? new Date(); await new TaskService(prisma).update(tid, task.dueDate ? { moveDays: 1 } : { dueDate: new Date(base.getTime() + 86_400_000).toISOString() }); toast = labels.moved }
         // Remove the buttons so the action isn't repeated.
         if (tgBotToken && cbChat !== undefined && cbMsgId !== undefined) {
           void tgApi(tgBotToken, 'editMessageReplyMarkup', { chat_id: cbChat, message_id: cbMsgId, reply_markup: { inline_keyboard: [] } }).catch(() => {})
@@ -1148,22 +1159,19 @@ export async function integrationRoutes(app: FastifyInstance, prisma: PrismaClie
 
     const message = update.message as Record<string, unknown> | undefined
     const botToken = cfg.botToken as string | undefined
-    // The agent's home project: unspecified notes/tasks/events land here.
-    const projectId = await ensureAgentProject(prisma, workspaceId, integration.id, cfg)
+    const userLanguage = taskLanguage(message?.from)
     const text = (message?.text as string | undefined)?.trim()
     const msgChatId = (message?.chat as Record<string, unknown> | undefined)?.id as number | undefined
-    if (text && /^(?:\/tasks(?:@\w+)?|(?:📋\s*)?Мои задачи)$/iu.test(text) && botToken && msgChatId) {
+    if (text && isTaskListCommand(text) && botToken && msgChatId) {
       if (String(msgChatId) === String(cfg.chatId)) {
         const tz = (await getAISettings(workspaceId, prisma)).timezone
-        const sent = await tgApi(botToken, 'sendMessage', { chat_id: msgChatId, ...await taskMenu(prisma, workspaceId, 'now', 0, tz) })
+        const sent = await tgApi(botToken, 'sendMessage', { chat_id: msgChatId, ...await taskMenu(prisma, workspaceId, 'now', 0, tz, undefined, userLanguage) })
         if (!sent?.ok) return reply.status(502).send({ error: 'Task list delivery failed' })
       }
       return reply.send({ ok: true })
     }
-    // Reply in the Telegram user's language (be/en, else default ru).
-    const langCode = (message?.from as Record<string, unknown> | undefined)?.language_code as string | undefined
-    const userLanguage: 'ru' | 'en' | 'be' = langCode?.startsWith('be') ? 'be' : langCode?.startsWith('en') ? 'en' : 'ru'
-
+    // The agent's home project: unspecified notes/tasks/events land here.
+    const projectId = await ensureAgentProject(prisma, workspaceId, integration.id, cfg)
     // Quick-capture commands stay explicit; everything else (free text and voice
     // transcripts) goes to the AI agent. /new resets the conversation history.
     const isQuickCmd = !!text && /^\/(note|task|start|help|search)(\s|@|$)/i.test(text)

@@ -86,17 +86,20 @@ export function TasksPage() {
   }
 
   // Open task from URL param (e.g. from entity ref chip click)
-  const { data: allTasks } = useQuery({
-    queryKey: ['tasks', projectId, '', ''],
-    queryFn: () => taskApi.list({ projectId, limit: 200 }),
-    enabled: !!searchParams.get('taskId'),
+  const taskId = searchParams.get('taskId')
+  const { data: linkedTask } = useQuery({
+    queryKey: ['tasks', projectId, 'linked', taskId],
+    queryFn: () => taskApi.getById(taskId!),
+    enabled: !!taskId && !!projectId, retry: false, staleTime: 0,
   })
   useEffect(() => {
-    const taskId = searchParams.get('taskId')
-    if (!taskId || !allTasks) return
-    const found = allTasks.items.find((task) => task.id === taskId)
-    if (found) { setSelectedTask(found); setSearchParams({}, { replace: true }) }
-  }, [searchParams, allTasks, setSearchParams])
+    if (taskId && linkedTask?.id === taskId && linkedTask.projectId === projectId) {
+      setSelectedTask(linkedTask)
+      const next = new URLSearchParams(searchParams)
+      next.delete('taskId')
+      setSearchParams(next, { replace: true })
+    }
+  }, [taskId, linkedTask, projectId, searchParams, setSearchParams])
 
   const { data, isLoading } = useQuery({
     queryKey: ['tasks', projectId, viewMode === 'board' ? '' : filterStatus, filterPriority, filterTagId],

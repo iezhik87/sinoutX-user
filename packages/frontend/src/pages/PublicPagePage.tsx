@@ -1,3 +1,6 @@
+import { getIntlLocale } from '@/i18n/dateLocale'
+import { useLanguageStore } from '@/stores/languageStore'
+import { useT } from '@/i18n'
 import { useParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Loader2, FileText } from 'lucide-react'
@@ -6,6 +9,8 @@ import { renderIcon } from '@/components/common/EmojiPicker'
 import { BlockEditor } from '@/components/editor/BlockEditor'
 
 export function PublicPagePage() {
+  const t = useT()
+  const locale = getIntlLocale(useLanguageStore(s => s.language))
   const { token } = useParams<{ token: string }>()
 
   const { data, isLoading, isError } = useQuery({
@@ -27,7 +32,7 @@ export function PublicPagePage() {
     return (
       <div className="flex flex-col items-center justify-center min-h-screen bg-surface-950 gap-3 text-slate-400">
         <FileText size={40} />
-        <p className="text-sm">Страница не найдена или доступ закрыт</p>
+        <p className="text-sm">{t.interfaceLabels.unavailable}</p>
       </div>
     )
   }
@@ -48,7 +53,7 @@ export function PublicPagePage() {
           />
         </div>
         <p className="mt-12 text-xs text-slate-700">
-          Обновлено: {new Date(data.updatedAt).toLocaleString()}
+          {t.interfaceLabels.updated}: {new Date(data.updatedAt).toLocaleString(locale)}
         </p>
       </div>
     </div>

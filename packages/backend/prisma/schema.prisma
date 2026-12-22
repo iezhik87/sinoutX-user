@@ -12,7 +12,22 @@ datasource db {
 // WORKSPACE — корневой контейнер
 // ═══════════════════════════════════════════════════
 
+model DeletedFile {
+  id String @id
+  workspaceId String @map("workspace_id")
+  filename String
+  size Int
+  bundleId String? @map("bundle_id")
+  bytes BigInt
+  snapshot Json
+  deletedAt DateTime @default(now()) @map("deleted_at")
+  workspace Workspace @relation(fields:[workspaceId],references:[id],onDelete:Cascade)
+  @@index([workspaceId,deletedAt])
+  @@map("deleted_files")
+}
+
 model Workspace {
+  deletedFiles DeletedFile[]
   id          String   @id @default(cuid())
   name        String
   description String?
@@ -68,6 +83,9 @@ enum WorkspaceMemberRole {
 // ═══════════════════════════════════════════════════
 
 model Canvas {
+  projectId String? @map("project_id")
+  project Project? @relation(fields:[projectId], references:[id], onDelete:SetNull)
+  @@index([projectId])
   id          String   @id @default(cuid())
   workspaceId String   @map("workspace_id")
   name        String   @default("Моя доска")
@@ -88,6 +106,9 @@ model Canvas {
 // ═══════════════════════════════════════════════════
 
 model Project {
+  trashedAt DateTime? @map("trashed_at")
+  previousStatus ProjectStatus? @map("previous_status")
+  canvases Canvas[]
   id          String        @id @default(cuid())
   workspaceId String        @map("workspace_id")
   name        String
@@ -106,6 +127,8 @@ model Project {
   createdAt   DateTime      @default(now()) @map("created_at")
   updatedAt   DateTime      @updatedAt @map("updated_at")
 
+  brief          ProjectBrief?
+  decisions      ProjectDecision[]
   aiMemoryPageId String?       @map("ai_memory_page_id")
 
   workspace      Workspace       @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
@@ -124,6 +147,36 @@ model Project {
 
   @@index([workspaceId])
   @@map("projects")
+}
+
+model ProjectBrief {
+  projectId String @id @map("project_id")
+  goal String
+  rules String @default("")
+  stage String
+  blocker String
+  nextStep String @map("next_step")
+  taskId String? @map("task_id")
+  pageId String? @map("page_id")
+  version Int @default(1)
+  updatedAt DateTime @updatedAt @map("updated_at")
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@map("project_briefs")
+}
+
+model ProjectDecision {
+  id String @id @default(cuid())
+  projectId String @map("project_id")
+  text String
+  reason String
+  pageId String? @map("page_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  archivedAt DateTime? @map("archived_at")
+  project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, createdAt])
+  @@map("project_decisions")
 }
 
 enum ProjectStatus {
@@ -266,6 +319,7 @@ model CollectionView {
 // ═══════════════════════════════════════════════════
 
 model Page {
+  automationReviews AutomationReview[]
   id           String   @id @default(cuid())
   projectId    String   @map("project_id")
   parentPageId String?  @map("parent_page_id")
@@ -276,6 +330,8 @@ model Page {
   yjsState     Bytes?   @map("yjs_state")
   type         PageType @default(PAGE)
   position     Int      @default(0)
+  deletionRoot String?  @map("deletion_root")
+  deletedAt    DateTime? @map("deleted_at")
   isDeleted    Boolean  @default(false) @map("is_deleted")
   isMemory     Boolean  @default(false) @map("is_memory")
   isPublic     Boolean  @default(false) @map("is_public")
@@ -321,6 +377,8 @@ model Task {
   startDate      DateTime?   @map("start_date")
   isRecurring    Boolean     @default(false) @map("is_recurring")
   recurrenceRule String?     @map("recurrence_rule")
+  recurrenceSeriesId String? @map("recurrence_series_id")
+  recurrenceExcluded DateTime[] @default([]) @map("recurrence_excluded")
   recurrenceAnchorAt DateTime? @map("recurrence_anchor_at")
   timeZone String? @map("time_zone")
   reminderAt     DateTime[]  @map("reminder_at")
@@ -342,6 +400,7 @@ model Task {
   timeEntries       TimeEntry[]
 
 
+  @@index([recurrenceSeriesId])
   @@index([projectId])
   @@index([boardId, boardColumnId])
   @@map("tasks")
@@ -395,6 +454,7 @@ model CalendarEvent {
   allDay         Boolean  @default(false) @map("all_day")
   isRecurring    Boolean  @default(false) @map("is_recurring")
   recurrenceRule String?  @map("recurrence_rule")
+  recurrenceExcluded DateTime[] @default([]) @map("recurrence_excluded")
   recurrenceAnchorAt DateTime? @map("recurrence_anchor_at")
   timeZone String? @map("time_zone")
   reminderAt     DateTime[] @map("reminder_at")
@@ -469,7 +529,35 @@ model Note {
 // ATTACHMENT — файл/вложение
 // ═══════════════════════════════════════════════════
 
+model OfficeRevision {
+  id String @id @default(cuid())
+  attachmentId String @map("attachment_id")
+  documentKey String @unique @map("document_key")
+  storagePath String @map("storage_path")
+  size Int
+  createdAt DateTime @default(now()) @map("created_at")
+  attachment Attachment @relation(fields:[attachmentId], references:[id], onDelete:Cascade)
+
+  @@index([attachmentId, createdAt])
+  @@map("office_revisions")
+}
+
+model FileSearchText {
+  locations Json?
+  sheetPreview Json? @map("sheet_preview")
+  attachmentId String @id @map("attachment_id")
+  storagePath String @map("storage_path")
+  body String @db.Text
+  state String
+  indexedAt DateTime @default(now()) @map("indexed_at")
+  file Attachment @relation(fields:[attachmentId],references:[id],onDelete:Cascade)
+  @@map("file_search_text")
+}
+
 model Attachment {
+  automationReviews AutomationReview[]
+  searchText FileSearchText?
+  revisions OfficeRevision[]
   id            String   @id @default(cuid())
   workspaceId   String   @map("workspace_id")
   projectId     String?  @map("project_id")
@@ -593,7 +681,39 @@ enum IntegrationStatus {
 // AUTH — пользователи и API-ключи
 // ═══════════════════════════════════════════════════
 
+model MailDraft {
+  preview   String
+  id        String      @id @default(cuid())
+  accountId String      @map("account_id")
+  account   MailAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  payload   String
+  revision  Int         @default(1)
+  locked    Boolean     @default(false)
+  updatedAt DateTime    @default(now()) @updatedAt @map("updated_at")
+
+  @@index([accountId, updatedAt])
+  @@map("mail_drafts")
+}
+
+model MailAccount {
+  drafts    MailDraft[]
+  canSend   Boolean @default(false) @map("can_send")
+  id          String @id @default(cuid())
+  userId      String @map("user_id")
+  user        User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider    String
+  address     String
+  credentials String
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  @@unique([userId, provider, address])
+  @@map("mail_accounts")
+}
+
 model User {
+  setupStep        Int      @default(0) @map("setup_step")
+  mailAccounts MailAccount[]
+  aiJobs AiJob[]
   id               String    @id @default(cuid())
   email            String    @unique
   name             String
@@ -788,10 +908,42 @@ model AiConversation {
   workspace Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   project   Project?   @relation(fields: [projectId], references: [id], onDelete: Cascade)
   messages  AiMessage[]
+  jobs      AiJob[]
 
   @@index([workspaceId])
   @@index([projectId])
   @@map("ai_conversations")
+}
+
+model AiJob {
+  id String @id @default(cuid())
+  requestKey String @map("request_key")
+  userId String @map("user_id")
+  conversationId String @map("conversation_id")
+  questionId String @map("question_id")
+  answerId String @unique @map("answer_id")
+  language String
+  context Json
+  telegram Boolean @default(false)
+  status String @default("queued")
+  attempts Int @default(0)
+  lease String?
+  expiresAt DateTime? @map("expires_at")
+  cancelRequested Boolean @default(false) @map("cancel_requested")
+  writing Boolean @default(false)
+  steps Json @default("[]")
+  checkpoint Json @default("[]")
+  draft String @default("")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  conversation AiConversation @relation(fields:[conversationId], references:[id], onDelete:Cascade)
+  user User @relation(fields:[userId],references:[id],onDelete:Cascade)
+
+  @@unique([userId,requestKey])
+  @@index([status,expiresAt,createdAt])
+  @@index([conversationId,status])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("ai_jobs")
 }
 
 model AiMessage {
@@ -935,6 +1087,7 @@ model TaskActivity {
 // ═══════════════════════════════════════════════════
 
 model AutomationRule {
+  automationReviews AutomationReview[]
   id           String   @id @default(cuid())
   projectId    String   @map("project_id")
   name         String
@@ -1134,6 +1287,7 @@ model CodeBudgetReservation {
 }
 
 model AiUsage {
+  jobId String? @map("job_id")
   id                String   @id @default(cuid())
   workspaceId       String?  @map("workspace_id")
   userId            String?  @map("user_id")
@@ -1155,6 +1309,7 @@ model AiUsage {
   @@index([workspaceId, createdAt(sort: Desc)])
   @@index([userId, createdAt(sort: Desc)])
   @@index([createdAt(sort: Desc)])
+  @@index([jobId])
   @@map("ai_usage")
 }
 
@@ -1208,4 +1363,23 @@ model ReminderSent {
   @@unique([kind, refId, remindAt])
   @@index([sentAt])
   @@map("reminder_sent")
+}
+
+model AutomationReview {
+  id String @id @default(uuid())
+  ruleId String @map("rule_id")
+  pageId String? @map("page_id")
+  attachmentId String? @map("attachment_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  reviewedAt DateTime? @map("reviewed_at")
+
+  rule AutomationRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  page Page? @relation(fields: [pageId], references: [id], onDelete: Cascade)
+  attachment Attachment? @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
+
+  @@unique([ruleId, pageId])
+  @@unique([ruleId, attachmentId])
+  @@index([pageId])
+  @@index([attachmentId])
+  @@map("automation_reviews")
 }

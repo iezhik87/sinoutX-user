@@ -5,7 +5,7 @@ import { GraphService } from '../graph/graph.service.js'
 import { createPageSchema, updatePageSchema, pageIdSchema, pageParamsSchema } from './page.schema.js'
 import { publish } from '../../lib/redis.js'
 import { z } from 'zod'
-import { denyIfNotMember, denyIfNoProjectAccess, getProjectWorkspaceId } from '../../lib/requireAccess.js'
+import { denyIfNotMember, denyIfNoProjectAccess, getProjectAccess, getProjectWorkspaceId } from '../../lib/requireAccess.js'
 
 export async function pageRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
   const service = new PageService(prisma)
@@ -32,8 +32,9 @@ export async function pageRoutes(fastify: FastifyInstance, prisma: PrismaClient)
     if (!page || page.isDeleted) {
       return reply.status(404).send({ statusCode: 404, error: 'Not Found', message: 'Page not found' })
     }
-    if (await denyIfNoProjectAccess(prisma, page.projectId, req.authUser!.id, reply)) return
-    return reply.send(page)
+    const access = await getProjectAccess(prisma, page.projectId, req.authUser!.id, req.authWorkspaceScope)
+    if (access === 'none') return reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'Access denied' })
+    return reply.send({ ...page, canEdit: access === 'write' })
   })
 
   // POST /pages
@@ -119,6 +120,19 @@ export async function pageRoutes(fastify: FastifyInstance, prisma: PrismaClient)
     if (!page) return reply.status(404).send({ error: 'Not found' })
     if (await denyIfNoProjectAccess(prisma, page.projectId, req.authUser!.id, reply)) return
     return reply.send(await graphService.getBacklinks(id))
+  })
+
+  fastify.get('/projects/:projectId/deleted-pages', async (req,reply)=>{
+    const {projectId}=z.object({projectId:z.string().cuid()}).parse(req.params)
+    if(await denyIfNoProjectAccess(prisma,projectId,req.authUser!.id,reply,{write:true}))return
+    return reply.send(await service.trash(projectId))
+  })
+
+  fastify.post('/projects/:projectId/deleted-pages/:id/restore', async (req,reply)=>{
+    const {projectId,id}=z.object({projectId:z.string().cuid(),id:pageIdSchema}).parse(req.params)
+    if(await denyIfNoProjectAccess(prisma,projectId,req.authUser!.id,reply,{write:true}))return
+    if(!await service.restore(projectId,id))return reply.status(404).send({error:'Page unavailable'})
+    return reply.status(204).send()
   })
 
   // DELETE /pages/:id (soft delete)

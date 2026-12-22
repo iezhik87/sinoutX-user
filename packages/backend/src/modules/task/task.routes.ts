@@ -1,7 +1,6 @@
 import { FastifyInstance } from 'fastify'
 import { PrismaClient } from '@prisma/client'
 import { TaskService } from './task.service.js'
-import { applyAutomations } from './automation.routes.js'
 import {
   createTaskSchema,
   updateTaskSchema,
@@ -46,8 +45,7 @@ export async function taskRoutes(fastify: FastifyInstance, prisma: PrismaClient)
     const wsId = await getProjectWorkspaceId(prisma, data.projectId)
     if (!wsId) return reply.status(404).send({ error: 'Project not found' })
     if (await denyIfNoProjectAccess(prisma, data.projectId, req.authUser!.id, reply, { write: true })) return
-    const task = await service.create(data)
-    applyAutomations(prisma, task.id, {}, true).catch(() => {})
+    const task = await service.create(data,req.authUser!.id)
     fireWebhooks(prisma, wsId, 'task.created', { id: task.id, title: task.title, status: task.status, projectId: task.projectId }).catch(() => null)
     return reply.status(201).send(task)
   })
@@ -66,16 +64,7 @@ export async function taskRoutes(fastify: FastifyInstance, prisma: PrismaClient)
     if (await denyIfNoProjectAccess(prisma, old.projectId, req.authUser!.id, reply, { write: true })) return
 
     const data = updateTaskSchema.parse(req.body)
-    const updated = await service.update(id, data)
-
-    // Apply automation rules (fire-and-forget — don't block response)
-    const automationChanges: Record<string, unknown> = {}
-    if (data.status !== undefined) automationChanges.status = data.status
-    if (data.priority !== undefined) automationChanges.priority = data.priority
-    if ('assignee' in data) automationChanges.assignee = data.assignee ?? null
-    if (Object.keys(automationChanges).length > 0) {
-      applyAutomations(prisma, id, automationChanges as any).catch(() => {})
-    }
+    const updated = await service.update(id, data,req.authUser!.id)
 
     if (wsId) {
       fireWebhooks(prisma, wsId, 'task.updated', { id: updated.id, title: updated.title, status: updated.status, projectId: updated.projectId }).catch(() => null)
@@ -209,7 +198,7 @@ export async function taskRoutes(fastify: FastifyInstance, prisma: PrismaClient)
           isDeleted: false,
           status: { notIn: ['DONE', 'CANCELLED'] },
           dueDate: { lte: in30days },
-          project: { workspaceId },
+          project: { workspaceId, trashedAt:null },
         },
         include: { project: { select: { id: true, name: true, color: true } } },
         orderBy: { dueDate: 'asc' },

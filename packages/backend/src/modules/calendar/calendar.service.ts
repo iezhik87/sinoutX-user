@@ -8,7 +8,7 @@ export class CalendarService {
   constructor(private prisma: PrismaClient) {}
 
   async list(query: ListEventsQuery) {
-    const where: Prisma.CalendarEventWhereInput = {}
+    const where: Prisma.CalendarEventWhereInput = {project:{trashedAt:null}}
     if (query.projectId) where.projectId = query.projectId
     if (query.from || query.to) {
       where.OR = [{ isRecurring: true }, { startAt: { ...(query.to ? { lt: new Date(query.to) } : {}) },
@@ -16,7 +16,7 @@ export class CalendarService {
     }
     // Если workspaceId — ищем по всем проектам workspace
     if (query.workspaceId) {
-      where.project = { workspaceId: query.workspaceId }
+      where.project = { trashedAt:null,workspaceId: query.workspaceId }
     }
     return this.prisma.calendarEvent.findMany({
       where,
@@ -69,13 +69,18 @@ export class CalendarService {
       if (end && end <= start) throw Object.assign(new Error('End must follow start'), { statusCode: 400 })
       const recurrenceRule = data.recurrenceRule === undefined ? old.recurrenceRule : data.recurrenceRule
       if ((data.isRecurring ?? old.isRecurring) && !recurrenceRule) throw Object.assign(new Error('Recurrence rule required'), { statusCode: 400 })
+      const resetSchedule = start.getTime() !== old.startAt.getTime() ||
+        (data.recurrenceRule !== undefined && data.recurrenceRule !== old.recurrenceRule) ||
+        (data.timeZone !== undefined && data.timeZone !== old.timeZone) ||
+        (data.isRecurring !== undefined && data.isRecurring !== old.isRecurring)
       return tx.calendarEvent.update({
       where: { id },
       data: {
         ...patch,
         startAt: moving || data.startAt ? start : undefined,
         endAt: end,
-        recurrenceAnchorAt: data.isRecurring === false ? null : (start.getTime() !== old.startAt.getTime() || (data.recurrenceRule !== undefined && data.recurrenceRule !== old.recurrenceRule) || (data.isRecurring === true && !old.isRecurring)) ? start : undefined,
+        recurrenceExcluded: resetSchedule ? [] : undefined,
+        recurrenceAnchorAt: data.isRecurring === false ? null : resetSchedule ? start : undefined,
         reminderAt: data.reminderAt?.map((d) => new Date(d)) ?? shiftReminders(old.reminderAt, delta),
         linkedDocuments: data.linkedDocuments as Prisma.InputJsonValue | undefined,
       },

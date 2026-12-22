@@ -203,88 +203,21 @@ sinout/
 
 ## Quick Start
 
-### Prerequisites
+### Install
 
-- Docker + Docker Compose
-- Git — the first step below clones the repository. Windows does not ship
-  it: `winget install --id Git.Git -e`, then reopen the terminal so `git`
-  lands in `PATH`. macOS: `xcode-select --install`. Most Linux distros
-  already have it. (No Git? See «Without Git» after step 1.)
-- 4 GB RAM (8 GB recommended — Meilisearch, SearXNG, Whisper and the
-  embedder are hungry). The embedder can be turned off with
-  `EMBEDDINGS_LOCAL_OFF=true` if memory is tight; semantic recall then
-  needs an external provider or does nothing.
-
-> **Windows / macOS:** this is memory *allocated to Docker Desktop* (Settings →
-> Resources), not your total system RAM — Docker Desktop runs in its own VM/WSL2
-> with its own cap, often left at a low default. Below ~4 GB, the frontend's
-> production build can fail with `JavaScript heap out of memory` mid-install.
-
-### 1. Clone
+Use Linux with Bash, Git, Python 3.9+, Docker Engine with BuildKit and Compose
+with `up --wait` support. Allow 8 GB RAM for the build. See [DEPLOY.md](DEPLOY.md)
+for ZIP installation and troubleshooting.
 
 ```bash
 git clone https://github.com/iezhik87/sinoutX-user.git
 cd sinoutX-user
+bash install.sh
 ```
 
-**Without Git.** The app itself never uses Git, so an archive works too:
-download the ZIP from the repository page (Code → Download ZIP) and unpack
-it. The catch is updates — `deploy.sh` pulls with Git, so an archive install
-has to be updated by hand. Installing Git is the easier path.
-
-### 2. Configure
-
-```bash
-cp .env.example .env
-nano .env
-```
-
-Required variables:
-
-```env
-# Database
-DB_USER=sinout
-DB_PASSWORD=your_strong_password
-
-# Redis
-REDIS_PASSWORD=your_redis_password
-
-# Meilisearch
-MEILI_KEY=your_meili_key_min_16_chars
-
-# MinIO (file storage)
-MINIO_USER=sinout
-MINIO_PASSWORD=your_minio_password
-
-# JWT (min 32 chars)
-JWT_SECRET=your_very_long_random_jwt_secret
-
-# Encrypts Vault secrets at rest — required, and back it up separately
-ENCRYPTION_KEY=your_32_byte_random_key
-
-# MCP gateway key (per-user API keys work too)
-MCP_API_KEY=your_mcp_key
-
-# App URL (CORS and links)
-CORS_ORIGIN=http://localhost:8090
-APP_URL=http://localhost:8090
-```
-
-> ⚠️ **`ENCRYPTION_KEY` protects the Vault.** Lose it and the secrets are gone —
-> a backup restores the records but cannot decrypt the values. Keep it somewhere
-> other than the archives.
-
-Optional: `SMTP_*` (password reset, email verification).
-
-### 3. Start
-
-```bash
-docker compose up -d
-```
-
-### 4. Open
-
-Navigate to **http://localhost:8090**.
+Open **http://localhost:8090** on the Docker host. The installer generates
+a private `.env`. Back it up separately. See [DEPLOY.md](DEPLOY.md) for
+remote access, optional services and non-interactive installation.
 
 You land on a sign-in screen. Press **Create account** and register — the
 instance does nothing until an account exists, and there is no seeded login.
@@ -293,10 +226,13 @@ The first registered user becomes the **owner** — every capability unlocked. A
 
 Add your AI provider key in **Settings → AI** to switch the assistant on.
 
-> **Reinstalling?** `docker compose down` leaves the database volume in place, so
-> the next start finds the old account and refuses to register a new one. To begin
-> from nothing, bring it down with `docker compose down -v` — the `-v` is what
-> removes the data.
+### Maintenance
+
+Run `bash install.sh` again after an interrupted installation. Keep the original
+`.env` and the same directory name. To upgrade an existing Git installation,
+run `bash update.sh --check` then `bash update.sh`. For a separate snapshot,
+use `bash backup.sh`. Store the result encrypted off the server. It contains
+credentials. See [backup and recovery](DEPLOY.md) before moving the instance.
 
 ---
 

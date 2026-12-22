@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { terms } from './ranking.mjs'
 import { ProviderError } from './providers.mjs'
 
 export function documentKind(type, url) {
@@ -31,10 +32,17 @@ export async function extractDocument(bytes, kind, signal) {
 // Keep neighbouring rows and the nearest section/table heading for context.
 export function excerpt(value, query = '', max = 1600) {
   if (value.length <= max) return { content: value, excerptStart: 0, truncated: false }
-  const tokens = [...new Set((query.toLowerCase().match(/[\p{L}]{4,}/gu) ?? []).slice(0, 40).map(t => t.length > 7 ? t.slice(0, -2) : t))]
+  const words = terms(query)
+  const tokens = words.filter(t => !/^\d/.test(t))
+  const numbers = words.filter(t => /^\d/.test(t)).map(t => t.replace(',', '.'))
   const lower = value.toLowerCase()
   const phrases = tokens.slice(0, -2).map((_, i) => new RegExp(tokens.slice(i, i + 3).map(t => t + '\\p{L}*').join('\\s+'), 'gu'))
   const anchors = new Set([0])
+  // Match complete numbers only. In particular, act 71 is not act 171.
+  if (numbers.length) for (const match of lower.matchAll(/\d+(?:[.,]\d+)?/g)) {
+    if (numbers.includes(match[0].replace(',', '.'))) anchors.add(Math.max(0, match.index - 300))
+    if (anchors.size >= 128) break
+  }
   for (const phrase of phrases) {
     let matches = 0
     for (const match of lower.matchAll(phrase)) {
@@ -49,12 +57,35 @@ export function excerpt(value, query = '', max = 1600) {
   let best = 0, bestScore = 0
   for (const at of anchors) {
     const block = lower.slice(at, at + max)
-    const score = tokens.filter(t => block.includes(t)).length + phrases.filter(p => { p.lastIndex = 0; return p.test(block) }).length * 5
+    const found = numbers.length ? new Set((block.match(/\d+(?:[.,]\d+)?/g) ?? []).map(n => n.replace(',', '.'))) : null
+    const score = 2 * numbers.filter(n => found?.has(n)).length + tokens.filter(t => block.includes(t)).length + phrases.filter(p => { p.lastIndex = 0; return p.test(block) }).length * 5
     if (score > bestScore) { best = at; bestScore = score }
   }
   let start = best
   const heading = value.lastIndexOf('\n', start)
   if (heading >= 0 && start - heading < 200) start = heading + 1
+  // Keep a numbered group together in DOCX/HTML and PDF layout tables.
+  // When the matching row follows subrows of another group, exclude those
+  // earlier values and the next group. No rows are concatenated or inferred.
+  const window = value.slice(start, start + max)
+  for (const row of window.matchAll(/^[ \t]*(\d{1,5})[ \t]+(?:\|[ \t]*)?([^\n]+)/gm)) {
+    const label = row[2].toLowerCase()
+    if (tokens.filter(t => label.includes(t)).length < 2) continue
+    const before = window.slice(0, row.index)
+    if (!/^[ \t]*\d+\.\d+[ \t]/m.test(before)) continue
+    const group = window.slice(row.index)
+    const child = new RegExp('^[ \\t]*' + row[1] + '\\.\\d+[ \\t]', 'm').exec(group)
+    if (!child) continue
+    const rest = group.slice(child.index)
+    const next = rest.search(/^(?:[ \t]*\d{1,5}[ \t]+(?:\||[ \t])|\[\/Table\]|[ \t]*Приложение[ \t]+\d+)/mi)
+    start += row.index
+    if (next > 0) return { content: group.slice(0, child.index + next).trimEnd(), excerptStart: start, truncated: true }
+    break
+  }
   const end = Math.min(value.length, start + max)
+  const partial = value.lastIndexOf('\n', end)
+  if (end < value.length && partial > start + max - 180 && value.slice(partial, end).includes(' | ')) {
+    return { content: value.slice(start, partial), excerptStart: start, truncated: true }
+  }
   return { content: value.slice(start, end), excerptStart: start, truncated: true }
 }

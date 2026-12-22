@@ -6,7 +6,7 @@ export class NoteService {
   constructor(private prisma: PrismaClient) {}
 
   async list(query: ListNotesQuery) {
-    const where: Prisma.NoteWhereInput = {}
+    const where: Prisma.NoteWhereInput = { AND:[{OR:[{projectId:null},{project:{trashedAt:null}}]}] }
     if (query.workspaceId) where.workspaceId = query.workspaceId
     if (query.projectId) {
       where.projectId = query.projectId

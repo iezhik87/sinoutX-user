@@ -4,7 +4,7 @@ import { z } from 'zod'
 import archiver from 'archiver'
 import { promises as fs } from 'fs'
 import { join } from 'path'
-import { minio, BUCKET, uploadFile } from '../../lib/storage.js'
+import { minio, BUCKET, uploadFile, bucketFor, ensureOfficeBucket, OFFICE_BUCKET } from '../../lib/storage.js'
 import { randomUUID } from 'crypto'
 import { tmpdir } from 'os'
 import { config } from '../../config/index.js'
@@ -119,7 +119,8 @@ export async function adminBackupRoutes(app: FastifyInstance, prisma: PrismaClie
       return reply.status(500).send({ error: 'backup_failed', message: e instanceof Error ? e.message : String(e) })
     }
     if (destination === MINIO) {
-      await minio.putObject(BUCKET, MINIO_PREFIX + name, buffer, buffer.byteLength, { 'Content-Type': 'application/zip' })
+      await ensureOfficeBucket()
+      await minio.putObject(OFFICE_BUCKET, MINIO_PREFIX + name, buffer, buffer.byteLength, { 'Content-Type': 'application/zip' })
     } else {
       const dir = dirByLabel(destination)
       if (!dir) return reply.status(400).send({ error: 'Unknown destination' })
@@ -144,8 +145,8 @@ export async function adminBackupRoutes(app: FastifyInstance, prisma: PrismaClie
         }
       } catch { /* dir not created yet */ }
     }
-    try {
-      const stream = minio.listObjectsV2(BUCKET, MINIO_PREFIX, true)
+    for (const bucket of [BUCKET, OFFICE_BUCKET]) try {
+      const stream = minio.listObjectsV2(bucket, MINIO_PREFIX, true)
       await new Promise<void>((res, rej) => {
         stream.on('data', (o) => { if (o.name?.endsWith('.zip')) out.push({ location: MINIO, name: o.name.replace(MINIO_PREFIX, ''), size: o.size ?? 0, createdAt: (o.lastModified ?? new Date()).toISOString() }) })
         stream.on('end', () => res())
@@ -163,7 +164,7 @@ export async function adminBackupRoutes(app: FastifyInstance, prisma: PrismaClie
     const safe = name.replace(/[/\\]/g, '')
     reply.header('Content-Type', 'application/zip')
     reply.header('Content-Disposition', `attachment; ${cdFilename(safe)}`)
-    if (location === MINIO) return reply.send(await minio.getObject(BUCKET, MINIO_PREFIX + safe))
+    if (location === MINIO) return reply.send(await minio.getObject(await backupBucket(safe), MINIO_PREFIX + safe))
     const dir = dirByLabel(location)
     if (!dir) return reply.status(404).send({ error: 'Unknown location' })
     return reply.send(await fs.readFile(join(dir.path, safe)))
@@ -174,7 +175,7 @@ export async function adminBackupRoutes(app: FastifyInstance, prisma: PrismaClie
     if (requireAdmin(req, reply)) return
     const { location, name } = z.object({ location: z.string(), name: z.string() }).parse(req.query)
     const safe = name.replace(/[/\\]/g, '')
-    if (location === MINIO) await minio.removeObject(BUCKET, MINIO_PREFIX + safe).catch(() => null)
+    if (location === MINIO) await minio.removeObject(await backupBucket(safe), MINIO_PREFIX + safe).catch(() => null)
     else { const dir = dirByLabel(location); if (dir) await fs.unlink(join(dir.path, safe)).catch(() => null) }
     return reply.send({ ok: true })
   })
@@ -189,7 +190,7 @@ export async function adminBackupRoutes(app: FastifyInstance, prisma: PrismaClie
     if (q.location && q.name) {
       const safe = q.name.replace(/[/\\]/g, '')
       if (q.location === MINIO) {
-        const stream = await minio.getObject(BUCKET, MINIO_PREFIX + safe)
+        const stream = await minio.getObject(await backupBucket(safe), MINIO_PREFIX + safe)
         const chunks: Buffer[] = []
         for await (const c of stream) chunks.push(c as Buffer)
         buffer = Buffer.concat(chunks)
@@ -257,7 +258,8 @@ export async function adminBackupRoutes(app: FastifyInstance, prisma: PrismaClie
           if (!e.entryName.startsWith('files/') || e.isDirectory) continue
           const key = e.entryName.slice('files/'.length)
           try {
-            await minio.putObject(BUCKET, key, e.getData())
+            const bytes = e.getData()
+            await uploadFile(key, bytes, guessMime(key), bytes.length)
             files++
           } catch { /* один файл не должен ронять всё восстановление */ }
         }
@@ -389,7 +391,7 @@ export async function adminBackupRoutes(app: FastifyInstance, prisma: PrismaClie
       const fileEntry = fileEntries.find((e) => e.entryName.endsWith(att.storagePath as string))
       let storagePath = att.storagePath as string
       if (fileEntry) {
-        try { await minio.statObject(BUCKET, storagePath) } catch {
+        try { await minio.statObject(bucketFor(storagePath), storagePath) } catch {
           const fb = fileEntry.getData()
           await uploadFile(storagePath, fb, att.mimeType as string, fb.byteLength)
           stats.files++
@@ -410,11 +412,17 @@ export async function adminBackupRoutes(app: FastifyInstance, prisma: PrismaClie
     // live in MinIO with no attachment row, so the loop above never touches them.
     // The backup now mirrors the whole bucket, so put them back too — otherwise a
     // restore is DB-complete but file-incomplete.
+    for (const v of D('officeRevisions')) {
+      await prisma.officeRevision.upsert({where:{id:v.id as string},update:{},create:{
+        id:v.id as string, attachmentId:v.attachmentId as string, documentKey:v.documentKey as string,
+        storagePath:v.storagePath as string, size:v.size as number, createdAt:new Date(v.createdAt as string),
+      }})
+    }
     const attachmentPaths = new Set(D('attachments').map((a) => a.storagePath as string))
     for (const e of fileEntries) {
       const objectName = e.entryName.slice(e.entryName.indexOf('files/') + 'files/'.length)
       if (!objectName || attachmentPaths.has(objectName)) continue
-      try { await minio.statObject(BUCKET, objectName) } catch {
+      try { await minio.statObject(bucketFor(objectName), objectName) } catch {
         const fb = e.getData()
         await uploadFile(objectName, fb, guessMime(objectName), fb.byteLength)
         stats.files++
@@ -424,4 +432,12 @@ export async function adminBackupRoutes(app: FastifyInstance, prisma: PrismaClie
     await writeAuditLog(prisma, { action: 'backup.restored', userId: req.authUser!.id, userEmail: req.authUser!.email, resourceType: 'instance', resourceName: 'full', ip: req.ip })
     return reply.send({ ok: true, stats })
   })
+}
+
+async function backupBucket(name: string) {
+  if (await minio.bucketExists(OFFICE_BUCKET)) {
+    try { await minio.statObject(OFFICE_BUCKET, MINIO_PREFIX + name); return OFFICE_BUCKET }
+    catch (e) { if (!['NotFound','NoSuchKey'].includes((e as Error & {code:string}).code)) throw e }
+  }
+  return BUCKET
 }

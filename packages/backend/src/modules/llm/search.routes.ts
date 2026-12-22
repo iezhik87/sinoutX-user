@@ -64,9 +64,10 @@ export async function webSearchRoutes(app: FastifyInstance, prisma: PrismaClient
         ...(r.content ? { content: r.content, fetchedAt: r.fetchedAt, truncated: r.truncated, resolvedUrl: r.resolvedUrl, format: r.format, excerptStart: r.excerptStart, pagesRead: r.pagesRead, pagesTotal: r.pagesTotal } : {}),
         ...(r.readStatus ? { readStatus: r.readStatus } : {}),
         ...(r.provider ? { provider: r.provider } : {}),
-        ...(r.sourceType ? { sourceType: r.sourceType } : {}),
+        ...(r.sourceType ? { sourceType: r.sourceType, jurisdictionMatch: r.jurisdictionMatch, authorityCountry: r.authorityCountry } : {}),
+        variants: r.variants, relevance: r.relevance, excerptRelevance: r.excerptRelevance,
         ...(r.publishedAt ? { publishedAt: r.publishedAt } : {}),
       }))
-    return reply.send({ results, ...(out.source === 'sinoutx-search' ? { search: { status: out.status, degraded: out.degraded, cached: out.cached, requestId: out.requestId, queries: out.queries, coverage: out.coverage, reads: out.reads, attempts: out.attempts } } : {}) })
+    return reply.send({ results, ...(out.source === 'sinoutx-search' ? { search: { status: out.status, degraded: out.degraded, cached: out.cached, requestId: out.requestId, queries: out.queries, coverage: out.coverage, evidence: out.evidence, reads: out.reads, attempts: out.attempts } } : {}) })
   })
 }

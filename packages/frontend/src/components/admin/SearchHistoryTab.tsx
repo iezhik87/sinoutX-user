@@ -44,7 +44,7 @@ const safeLink = (value: unknown) => { try { const url = new URL(str(value)); re
 
 export function SearchHistoryTab() {
   const language = useLanguageStore(s => s.language)
-  const light = useThemeStore(s => !['dark', 'hud'].includes(s.theme))
+  const light = useThemeStore(s => !['dark', 'hud', 'aurora'].includes(s.theme))
   const t = labels[language], index = language === 'ru' ? 0 : language === 'en' ? 1 : 2
   const [draft, setDraft] = useState(blank), [filters, setFilters] = useState(blank)
   const [cursor, setCursor] = useState<string>(), [pages, setPages] = useState<(string | undefined)[]>([])
@@ -68,11 +68,38 @@ export function SearchHistoryTab() {
     error: light ? 'bg-red-500/10 text-red-700' : 'bg-red-500/10 text-red-300',
   }
   const status = (value: string) => <span className={cn('text-xs rounded-full px-2 py-1 inline-block', badgeColors[value === 'empty' ? 'partial' : value] ?? badgeColors.error)}>{statusText(value)}</span>
+  const quality = (response: Record<string, unknown>) => {
+    const queries = Array.isArray(response.queries) ? response.queries : []
+    const coverage = list(response.coverage).filter(item => typeof item.returned === 'boolean')
+    if (!coverage.length) return null
+    return <div className="mt-3 space-y-2 text-xs">
+      <p className="text-slate-400">{['Проверка по запросам', 'Coverage by query', 'Праверка па запытах'][index]}</p>
+      {coverage.map((item, i) => {
+        const label = item.matched ? ['Есть совпадения в тексте', 'Text matches', 'Ёсць супадзенні ў тэксце']
+          : item.read ? ['Прочитано без совпадений', 'Read without matches', 'Прачытана без супадзенняў']
+          : item.returned ? ['Только выдача', 'Search leads only', 'Толькі выдача']
+          : item.found ? ['Не вошло в ответ', 'Omitted from results', 'Не ўвайшло ў адказ']
+          : ['Нет результатов', 'No results', 'Няма вынікаў']
+        return <div key={i} className="flex flex-wrap items-baseline justify-between gap-1">
+          <span className="text-slate-300 break-words min-w-0">{str(queries[Number(item.variant)])}</span>
+          <span className={item.matched ? 'text-primary-400' : light ? 'text-amber-700' : 'text-amber-300'}>{label[index]}</span>
+        </div>
+      })}
+      <p className="text-slate-500">{['Совпадение слов или чисел не подтверждает вывод.', 'Matching terms or numbers do not establish a claim.', 'Супадзенне слоў ці лічбаў не пацвярджае выснову.'][index]}</p>
+    </div>
+  }
   const source = (value: Record<string, unknown>, key: string | number) => {
     const href = safeLink(value.url)
     return <div key={key} className="border border-slate-800 rounded-lg p-3 space-y-1 min-w-0">
       <div className="text-sm text-slate-200 break-words">{str(value.title) || t.source}</div>
       {href && <a href={href} target="_blank" rel="noopener noreferrer" className="block text-xs text-primary-400 break-all">{href}</a>}
+      <div className="flex flex-wrap gap-x-3 text-xs text-slate-400">
+        {value.sourceType === 'public_authority' && <span>{['Государственный ресурс', 'Public authority', 'Дзяржаўны рэсурс'][index]} {str(value.authorityCountry).toUpperCase()}</span>}
+        {value.sourceType === 'documentation' && <span>{['Документация', 'Documentation', 'Дакументацыя'][index]}</span>}
+        {value.jurisdictionMatch === 'other' && <span className={light ? 'text-amber-700' : 'text-amber-300'}>{['Другая страна', 'Different jurisdiction', 'Іншая краіна'][index]}</span>}
+        {typeof value.pagesRead === 'number' && typeof value.pagesTotal === 'number' && <span>{['Прочитано страниц', 'Pages read', 'Прачытана старонак'][index]} {value.pagesRead}/{value.pagesTotal}</span>}
+        {value.truncated === true && <span>{['Неполный текст', 'Partial text', 'Няпоўны тэкст'][index]}</span>}
+      </div>
       {str(value.snippet) && <p className="text-xs text-slate-400 whitespace-pre-wrap break-words">{str(value.snippet)}</p>}
       {str(value.content) && <div className="mt-2"><p className="text-xs text-slate-500">{t.excerpt}</p><pre className="text-xs text-slate-300 whitespace-pre-wrap break-words max-h-60 overflow-y-auto">{str(value.content)}</pre></div>}
       {str(value.readStatus) && <p className="text-xs text-slate-500">readStatus: {str(value.readStatus)}{str(value.provider) ? ` · ${str(value.provider)}` : ''}</p>}
@@ -130,7 +157,7 @@ export function SearchHistoryTab() {
           {list(event.data.results).map((hit, i) => source(hit, i))}
           <details><summary className="text-xs text-slate-500 cursor-pointer">{t.raw}</summary><pre className="text-xs text-slate-400 whitespace-pre-wrap break-words max-h-80 overflow-y-auto mt-2">{JSON.stringify(event.data, null, 2)}</pre></details>
         </li>)}</ol></div>
-        <div><h3 className="text-sm font-semibold text-slate-200 mb-2">{t.output}</h3>{detail.data.response ? <>{status(str(detail.data.response.status))}<div className="space-y-2 mt-3">{list(detail.data.response.results).map((hit, i) => source(hit, i))}</div><details className="mt-3"><summary className="text-xs text-slate-500 cursor-pointer">JSON</summary><pre className="text-xs text-slate-400 whitespace-pre-wrap break-words max-h-96 overflow-y-auto mt-2">{JSON.stringify(detail.data.response, null, 2)}</pre></details></> : <p className="text-sm text-slate-500">{t.noFinal}</p>}</div>
+        <div><h3 className="text-sm font-semibold text-slate-200 mb-2">{t.output}</h3>{detail.data.response ? <>{status(str(detail.data.response.status))}{quality(detail.data.response)}<div className="space-y-2 mt-3">{list(detail.data.response.results).map((hit, i) => source(hit, i))}</div><details className="mt-3"><summary className="text-xs text-slate-500 cursor-pointer">JSON</summary><pre className="text-xs text-slate-400 whitespace-pre-wrap break-words max-h-96 overflow-y-auto mt-2">{JSON.stringify(detail.data.response, null, 2)}</pre></details></> : <p className="text-sm text-slate-500">{t.noFinal}</p>}</div>
       </div>}
     </Modal>
   </section>

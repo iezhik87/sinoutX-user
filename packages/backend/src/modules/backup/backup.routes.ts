@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import type { PrismaClient } from '@prisma/client'
 import { z } from 'zod'
 import archiver from 'archiver'
-import { minio, BUCKET, uploadFile } from '../../lib/storage.js'
+import { minio, isOfficeKey, bucketFor, readStoredFile, uploadFile } from '../../lib/storage.js'
 import { randomUUID } from 'crypto'
 import { denyIfNotMember } from '../../lib/requireAccess.js'
 import { writeAuditLog } from '../../lib/audit.js'
@@ -59,7 +59,7 @@ export async function backupRoutes(app: FastifyInstance, prisma: PrismaClient) {
     const ownerId = await getWorkspaceOwnerId(prisma, workspaceId)
     const dump = await exportWorkspace(prisma, workspaceId, ownerId)
     // Файлы кладём по тем же путям, что записаны в строках вложений.
-    const attachments = (dump.models.Attachment ?? []) as { storagePath: string }[]
+    const attachments = [...(dump.models.Attachment ?? []), ...(dump.models.OfficeRevision ?? [])] as { storagePath: string }[]
 
     // Перешифровка секретов под фразу человека. Расшифровываем своим ключом —
     // мы это можем — и тут же закрываем его собственным. Дальше архив не читаем
@@ -112,7 +112,7 @@ export async function backupRoutes(app: FastifyInstance, prisma: PrismaClient) {
     // files/ — файлы из MinIO (сохраняем с оригинальным storagePath как именем)
     for (const att of attachments) {
       try {
-        const stream = await minio.getObject(BUCKET, att.storagePath)
+        const stream = await readStoredFile(att.storagePath)
         archive.append(stream, { name: `${zipName}/files/${att.storagePath}` })
       } catch {
         // файл пропал из MinIO — пропускаем
@@ -218,6 +218,14 @@ export async function backupRoutes(app: FastifyInstance, prisma: PrismaClient) {
         }
       }
 
+      // A portable archive cannot grant access to existing private objects.
+      const privateKeys = new Map<string,string>()
+      for (const row of [...(dump.models.Attachment ?? []), ...(dump.models.OfficeRevision ?? [])]) {
+        const key = row.storagePath
+        if (typeof key !== 'string' || !isOfficeKey(key)) continue
+        if (!privateKeys.has(key)) privateKeys.set(key, 'office-documents/' + randomUUID() + '.' + (key.match(/(docx|xlsx|pptx)$/i)?.[1] ?? 'bin'))
+        row.storagePath = privateKeys.get(key)!
+      }
       const report = await importWorkspace(prisma, dump, req.authUser!.id)
 
       // Файлы: путь внутри архива и есть storagePath. Тип берём из строки
@@ -231,10 +239,11 @@ export async function backupRoutes(app: FastifyInstance, prisma: PrismaClient) {
         if (e.isDirectory) continue
         const at = e.entryName.indexOf('/files/')
         if (at < 0) continue
-        const storagePath = e.entryName.slice(at + '/files/'.length)
+        const original = e.entryName.slice(at + '/files/'.length)
+        const storagePath = isOfficeKey(original) ? privateKeys.get(original) : original
         if (!storagePath) continue
         try {
-          await minio.statObject(BUCKET, storagePath)
+          await minio.statObject(bucketFor(storagePath), storagePath)
         } catch {
           const buf = e.getData()
           await uploadFile(storagePath, buf, mimeOf.get(storagePath) ?? 'application/octet-stream', buf.byteLength)
@@ -458,13 +467,13 @@ export async function backupRoutes(app: FastifyInstance, prisma: PrismaClient) {
     for (const att of d.attachments ?? []) {
       // Найти файл в ZIP по storagePath
       const fileEntry = fileEntries.find((e) => e.entryName.endsWith(att.storagePath))
-      let storagePath = att.storagePath
+      let storagePath = isOfficeKey(att.storagePath) ? 'office-documents/' + randomUUID() + '.bin' : att.storagePath
 
       if (fileEntry) {
         const fileBuffer = fileEntry.getData()
         // Загрузить в MinIO (если путь уже занят — создать новый)
         try {
-          await minio.statObject(BUCKET, storagePath)
+          await minio.statObject(bucketFor(storagePath), storagePath)
           // Файл уже есть — пропускаем MinIO загрузку
         } catch {
           // Файла нет — загружаем

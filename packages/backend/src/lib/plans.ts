@@ -235,7 +235,11 @@ export async function canUploadFile(prisma: PrismaClient, workspaceId: string, f
     where: { workspaceId: { in: ownedIds } },
     _sum: { size: true },
   })
-  const usedBytes = Number(result._sum.size ?? 0)
+  const revisions = await prisma.officeRevision.aggregate({
+    where: { attachment: { workspaceId: { in: ownedIds } } }, _sum: {size:true},
+  })
+  const trash = await prisma.deletedFile.aggregate({where:{workspaceId:{in:ownedIds}},_sum:{bytes:true}})
+  const usedBytes = Number(trash._sum.bytes ?? 0) + Number(result._sum.size ?? 0) + Number(revisions._sum.size ?? 0)
   const usedMb = Math.round(usedBytes / 1024 / 1024)
 
   // A hard stop exactly at the limit turns «one byte over» into «buy a whole
@@ -270,6 +274,10 @@ export async function getAllUsersStorage(prisma: PrismaClient): Promise<Map<stri
   const limitForPlan = (plan: string) => (planLimits?.[plan] ?? DEFAULT_LIMITS[plan] ?? DEFAULT_LIMITS.free).storageMb
 
   const bytesByWs = new Map<string, number>(usageByWs.map((g) => [g.workspaceId, Number(g._sum.size ?? 0)]))
+  const versions = await prisma.$queryRaw<{ workspace_id: string; bytes: bigint }[]>`
+    SELECT a.workspace_id, SUM(r.size)::bigint AS bytes
+      FROM office_revisions r JOIN attachments a ON a.id=r.attachment_id GROUP BY a.workspace_id`
+  for (const row of versions) bytesByWs.set(row.workspace_id,(bytesByWs.get(row.workspace_id) ?? 0)+Number(row.bytes))
   const out = new Map<string, { usedBytes: number; limitMb: number }>()
   for (const u of users) {
     const limitMb = effectiveStorageMb(u, limitForPlan(effectivePlan(u)))
@@ -309,7 +317,11 @@ export async function getUserPlanUsage(prisma: PrismaClient, userId: string) {
     where: { workspaceId: { in: workspaceIds } },
     _sum: { size: true },
   })
-  const storageMb = Math.round(Number(storageResult._sum.size ?? 0) / 1024 / 1024)
+  const history = await prisma.officeRevision.aggregate({
+    where: { attachment: { workspaceId: { in: workspaceIds } } }, _sum: {size:true},
+  })
+  const trash = await prisma.deletedFile.aggregate({where:{workspaceId:{in:workspaceIds}},_sum:{bytes:true}})
+  const storageMb = Math.round((Number(trash._sum.bytes ?? 0) + Number(storageResult._sum.size ?? 0) + Number(history._sum.size ?? 0)) / 1024 / 1024)
 
   // Head count against the collaboration cap = owner + everyone he shared with
   // (workspace members and per-project shares, de-duplicated). Matches the gate.

@@ -67,7 +67,7 @@ async function main() {
   globalThis.fetch = (async (input: any, init: any) => {
     const url = String(input?.url ?? input)
     if (url.startsWith(baseUrl)) return originalFetch(input, init)
-    if (url.startsWith('https://output-search.test')) { searchCalls++; return Response.json({ results: [{ title: 'Collected evidence', url: 'https://evidence.invalid/source', content: 'Preserved search lead', engine: 'bing' }] }) }
+    if (url.startsWith('https://output-search.test')) { searchCalls++; return Response.json({ results: [{ title: 'Collected evidence', url: 'https://evidence.invalid/source' + (scenario === 'limit' ? '/' + searchCalls : ''), content: 'Preserved search lead', engine: 'bing' }] }) }
     throw new Error('Unexpected request in test')
   }) as typeof fetch
   console.info = (...args) => { if (args[0] === '[ai-process]') logs.push(args.join(' ')); else originalInfo(...args) }

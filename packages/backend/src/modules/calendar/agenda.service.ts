@@ -4,12 +4,12 @@ import { CLOSED_TASK_STATUSES, isOpenTask, isValidRule, recurringDates, wallDate
 export interface AgendaItem {
   id: string; kind: 'task' | 'event' | 'reminder'; entityId: string; entityType: 'task' | 'event'; projectId: string
   title: string; startAt: string; endAt: string | null; allDay: boolean; status?: string; priority?: string; timeZone: string
-  recurring: boolean; projected: boolean; project: { name: string; color: string | null }
+  occurrenceAt?: string; recurring: boolean; projected: boolean; project: { name: string; color: string | null }
 }
 export async function getAgenda(prisma: PrismaClient, options: { projectId?: string; workspaceId?: string; from: string; to: string; includeClosed?: boolean; timeZone?: string }) {
   const from = new Date(options.from), to = new Date(options.to)
-  const project = { ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}), ...(options.projectId ? { id: options.projectId } : {}) }
-  const scope = Prisma.sql`${options.workspaceId ? Prisma.sql`AND p.workspace_id = ${options.workspaceId}` : Prisma.empty} ${options.projectId ? Prisma.sql`AND p.id = ${options.projectId}` : Prisma.empty}`
+  const project = { trashedAt:null, ...(options.workspaceId ? { workspaceId: options.workspaceId } : {}), ...(options.projectId ? { id: options.projectId } : {}) }
+  const scope = Prisma.sql`AND p.trashed_at IS NULL ${options.workspaceId ? Prisma.sql`AND p.workspace_id = ${options.workspaceId}` : Prisma.empty} ${options.projectId ? Prisma.sql`AND p.id = ${options.projectId}` : Prisma.empty}`
   // Date-array range filtering belongs in SQL, otherwise thousands of old
   // reminder arrays can crowd current entries out of a bounded calendar feed.
   const [reminderTasks, reminderEvents] = await Promise.all([
@@ -23,6 +23,7 @@ export async function getAgenda(prisma: PrismaClient, options: { projectId?: str
     prisma.calendarEvent.findMany({ where: { project, OR: [{ isRecurring: true }, { startAt: { lt: to }, OR: [{ endAt: { gt: from } }, { endAt: null, startAt: { gte: from } }] }, { id: { in: reminderEvents.map(e => e.id) } }] },
       include: { project: { select: { name: true, color: true } } }, orderBy: [{ startAt: 'asc' }, { id: 'asc' }], take: 2001 }),
   ])
+  const skipped: AgendaItem[] = []
   const items = new Map<string, AgendaItem>()
   const overlaps = (start: Date, end?: Date | null, inclusive = false) => start < to && (end && end > start ? inclusive ? end >= from : end > from : start >= from)
   for (const [kind, records] of [['task', tasks.slice(0, 2000)], ['event', events.slice(0, 2000)]] as const) {
@@ -41,18 +42,22 @@ export async function getAgenda(prisma: PrismaClient, options: { projectId?: str
       const lead = Math.min(366 * 86400000, Math.max(0, ...offsets.map(x => -x)))
       const lag = Math.min(366 * 86400000, Math.max(0, ...offsets))
       const dates = recurring && base ? recurringDates(record.recurrenceAnchorAt ?? base, rule!, new Date(Math.max(base.getTime(), from.getTime() - Math.max(duration, lag))), new Date(to.getTime() + Math.max(lead, task ? duration : 0)), 1500, timeZone) : base ? [base] : []
+      const excluded=new Set(record.recurrenceExcluded.map(d=>d.getTime()))
       for (const date of dates) {
         const projected = recurring && date.getTime() !== base!.getTime()
+        const omitted=projected&&excluded.has(date.getTime())
         const at = task ? recurring ? new Date(date.getTime() - duration) : start! : date
         const until = event ? shiftedEventEnd(event.startAt, event.endAt, date, event.allDay, timeZone) : duration > 0 ? recurring ? date : end : null
         const local = wallDate(at, timeZone)
         const allDay = event ? event.allDay : at.getUTCHours() === 0 && at.getUTCMinutes() === 0 || local.getUTCHours() === 0 && local.getUTCMinutes() === 0
         if (overlaps(at, until, !!task)) {
-          const item: AgendaItem = { id: `${kind}:${record.id}:${at.toISOString()}`, entityId: record.id, entityType: kind, kind,
+          const item: AgendaItem = { id: `${kind}:${record.id}:${at.toISOString()}`, entityId: record.id, entityType: kind, kind, occurrenceAt:date.toISOString(),
             projectId: record.projectId, title: record.title, startAt: at.toISOString(), endAt: until?.toISOString() ?? null, allDay,
             ...(task ? { status: task.status, priority: task.priority } : {}), timeZone, recurring: record.isRecurring, projected, project: record.project }
-          items.set(item.id, item)
+          if(omitted)skipped.push(item)
+          else items.set(item.id, item)
         }
+        if(omitted)continue
         if (open) for (const offset of offsets) {
           const at = new Date(date.getTime() + offset)
           if (at < from || at >= to) continue
@@ -70,6 +75,6 @@ export async function getAgenda(prisma: PrismaClient, options: { projectId?: str
     }
   }
   const sorted = [...items.values()].sort((a, b) => a.startAt.localeCompare(b.startAt) || a.id.localeCompare(b.id))
-  return { items: sorted.slice(0, 5000), truncated: tasks.length > 2000 || events.length > 2000 || reminderTasks.length > 2000 || reminderEvents.length > 2000 || sorted.length > 5000,
+  return { skipped:skipped.slice(0,5000), items: sorted.slice(0, 5000), truncated: skipped.length>5000 || tasks.length > 2000 || events.length > 2000 || reminderTasks.length > 2000 || reminderEvents.length > 2000 || sorted.length > 5000,
     from: options.from, to: options.to, generatedAt: new Date().toISOString() }
 }

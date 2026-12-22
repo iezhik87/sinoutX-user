@@ -32,7 +32,7 @@ export function useKeyboardShortcuts(options?: Options) {
       // ── Ctrl/Cmd shortcuts (work everywhere) ──────────────────────────────
       if (ctrl) {
         // Ctrl+K — search / command palette
-        if (e.key === 'k') {
+        if (e.code === 'KeyK' || e.key.toLowerCase() === 'k') {
           e.preventDefault()
           options?.onOpenSearch?.()
           return
@@ -81,7 +81,7 @@ export function useKeyboardShortcuts(options?: Options) {
           case 'h': navigate('/'); break
           case 'n': navigate('/notes'); break
           case 'c': navigate('/calendar'); break
-          case 'g': navigate('/graph'); break
+          case 'g': navigate('/canvas?view=3d'); break
           case 's': navigate('/settings'); break
           case 't': navigate('/templates'); break
         }

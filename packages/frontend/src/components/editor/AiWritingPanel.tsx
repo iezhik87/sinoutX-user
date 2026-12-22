@@ -10,7 +10,7 @@ export type AiWriteAction = 'continue' | 'improve' | 'summarize' | 'shorter' | '
 interface AiWritingPanelProps {
   action: AiWriteAction
   contextText: string
-  onInsert: (text: string) => void
+  onInsert: (text: string) => boolean
   onDiscard: () => void
 }
 
@@ -32,6 +32,8 @@ export function AiWritingPanel({ action, contextText, onInsert, onDiscard }: AiW
   const { language } = useLanguageStore()
   const { currentWorkspaceId } = useWorkspaceStore()
   const t = useT()
+  const [stale,setStale]=useState(false)
+  const l=(ru:string,en:string,be:string)=>language==='en'?en:language==='be'?be:ru
   const [output, setOutput] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -49,6 +51,7 @@ export function AiWritingPanel({ action, contextText, onInsert, onDiscard }: AiW
   }
 
   const run = () => {
+    abortRef.current?.abort()
     setOutput('')
     setError('')
     setLoading(true)
@@ -58,8 +61,13 @@ export function AiWritingPanel({ action, contextText, onInsert, onDiscard }: AiW
     const prompt = buildPrompt(action, language, contextText)
     aiApi.streamChat(
       [{ role: 'user', content: prompt }],
-      { workspaceId: currentWorkspaceId ?? undefined, userLanguage: language as 'ru' | 'en' | 'be' },
+      { writingPreview:true, workspaceId: currentWorkspaceId ?? undefined, userLanguage: language as 'ru' | 'en' | 'be' },
       (event) => {
+        if(abort.signal.aborted)return
+        if(event.type==='error'){
+          setLoading(false)
+          setError(t.editor.aiWrite.error)
+        }
         if (event.type === 'text' && event.text) {
           setOutput((prev) => prev + event.text)
         }
@@ -89,7 +97,7 @@ export function AiWritingPanel({ action, contextText, onInsert, onDiscard }: AiW
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: 'var(--bg-overlay)' }}>
       <div
-        className="w-full max-w-xl mx-4 rounded-2xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden animate-fade-in"
+        className="w-full max-w-3xl max-h-[92dvh] mx-4 rounded-2xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden animate-fade-in"
         style={{ background: 'var(--bg-elevated)' }}
       >
         {/* Header */}
@@ -109,10 +117,16 @@ export function AiWritingPanel({ action, contextText, onInsert, onDiscard }: AiW
           </button>
         </div>
 
-        {/* Output */}
+        <section className="overflow-auto min-h-0">
+        <div className="mx-5 my-3 rounded-xl border-l-4 border-orange-400 bg-orange-400/10 p-3">
+          <strong className="text-xs">{l('Исходный текст','Original','Зыходны тэкст')}</strong>
+          <p className="whitespace-pre-wrap break-words text-sm max-h-40 overflow-auto">{contextText}</p>
+        </div>
+        <div className="mx-5 mb-3 rounded-xl border-l-4 border-teal-500 bg-teal-500/10 p-3">
+        <strong className="text-xs">{l('Предложение ИИ','AI suggestion','Прапанова ШІ')}</strong>
         <div
           ref={outputRef}
-          className="px-5 py-4 min-h-32 max-h-80 overflow-y-auto text-sm text-slate-200 leading-relaxed whitespace-pre-wrap"
+          className="py-2 min-h-24 max-h-80 overflow-y-auto text-sm text-slate-200 leading-relaxed whitespace-pre-wrap"
         >
           {loading && !output && (
             <div className="flex items-center gap-2 text-slate-500">
@@ -120,18 +134,21 @@ export function AiWritingPanel({ action, contextText, onInsert, onDiscard }: AiW
               <span>{t.editor.aiWrite.generating}</span>
             </div>
           )}
-          {output}
+          {loading?output:<textarea aria-label={l('Предложение ИИ','AI suggestion','Прапанова ШІ')} className="w-full bg-transparent min-h-32 resize-y" value={output} onChange={e=>setOutput(e.target.value)}/>}
           {loading && output && (
             <span className="inline-block w-0.5 h-4 bg-primary-400 animate-pulse ml-0.5 align-text-bottom" />
           )}
           {error && <p className="text-red-400">{error}</p>}
         </div>
 
+        </div>
+        {stale&&<p role="alert" className="px-5 py-2">{l('Документ изменился. Скопируйте предложение и заново выделите текст.','Document changed. Copy this suggestion and reselect the text.','Дакумент змяніўся. Скапіюйце прапанову і вылучыце тэкст зноў.')}</p>}
+        </section>
         {/* Actions */}
-        <div className="flex items-center justify-between gap-3 px-5 py-3 border-t border-slate-700/60">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 border-t border-slate-700/60">
           <button
             onClick={() => run()}
-            disabled={loading}
+            disabled={loading||stale}
             className="flex items-center gap-1.5 text-xs text-slate-500 hover:text-slate-300 transition-colors disabled:opacity-40"
           >
             <RotateCcw size={12} />
@@ -143,8 +160,8 @@ export function AiWritingPanel({ action, contextText, onInsert, onDiscard }: AiW
               {t.editor.aiWrite.discard}
             </button>
             <button
-              onClick={() => output && onInsert(output)}
-              disabled={!output || loading}
+              onClick={() => {if(!onInsert(output))setStale(true)}}
+              disabled={!output.trim() || loading || !!error || stale}
               className="btn-primary text-xs px-3 py-1.5 disabled:opacity-40"
             >
               <Check size={13} className="mr-1" />

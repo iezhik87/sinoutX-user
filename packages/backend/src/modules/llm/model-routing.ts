@@ -11,7 +11,8 @@ import { isPriceCapRejection, PriceCapError } from '../../lib/openRouterPolicy.j
 import { BudgetError, quoteCodeRequest, reserveCodeBudget, markCodeBudget, releaseCodeBudget, isPreInferenceRejection, type CodeBudgetFunding } from '../../lib/taskBudget.js'
 
 type CodeModel = NonNullable<ReturnType<typeof getManagedCode>>
-interface PinnedRoute { tier: ModelTier; fingerprint: string; fallback?: 'router_failed'; failureReason?: string }
+type ModelIdentity = Pick<CodeModel,'provider'|'model'|'baseUrl'>
+interface PinnedRoute { manual?: boolean; tier: ModelTier; fingerprint: string; fallback?: 'router_failed'; failureReason?: string }
 const TTL = 24 * 60 * 60
 const ROUTER_TIMEOUT = 8_000
 
@@ -30,29 +31,39 @@ export function modelTiers() {
   ], specialists: WORKER_ROLES.map(id => ({ id, configured: !!getManagedWorker(id) })) }
 }
 
+interface RouteIdentity { userId:string; apiKeyId:string; scope?:string[]; routingKey:string; initial:boolean }
+
+function routeKey(args:RouteIdentity, worker=false){
+  const id=createHash('sha256').update(JSON.stringify([args.userId,args.apiKeyId,[...(args.scope??[])].sort(),args.routingKey])).digest('hex')
+  return (worker?'sinoutx:code-worker:':'sinoutx:code-route:')+id
+}
+
+async function pinSelection(key:string, next:string, initial:boolean){
+  if(redis.status!=='ready')throw new RoutingError(503,'routing_unavailable','Хранилище маршрутов временно недоступно.')
+  if(initial)await redis.set(key,next,'EX',TTL,'NX')
+  const pinned=await redis.get(key)
+  if(!pinned)throw new RoutingError(409,'model_route_expired','Маршрут этого хода истёк. Начните новый ход.')
+  if(pinned!==next)throw new RoutingError(409,'model_route_changed','Модель или роль этого хода изменилась. Начните новый ход.')
+  await redis.expire(key,TTL)
+}
+
 /** The strategist chose the specialty; no extra classifier call. Pin all tool steps. */
-export async function resolveWorkerModel(args: { userId: string; apiKeyId: string; scope?: string[]; routingKey: string; role: WorkerRole; initial: boolean }) {
-  if (redis.status !== 'ready') throw new RoutingError(503, 'routing_unavailable', 'Нет связи с хранилищем маршрутов исполнителей.')
-  const id = createHash('sha256').update(JSON.stringify([args.userId, args.apiKeyId, [...(args.scope ?? [])].sort(), args.routingKey])).digest('hex')
-  const key = `sinoutx:code-worker:${id}`
+export async function resolveWorkerModel(args: RouteIdentity & {role:WorkerRole}) {
   const slot = getManagedWorker(args.role)
   if (!slot) throw new RoutingError(503, 'worker_not_configured', `Исполнитель «${args.role}» не настроен. Настройте его модель в админке SinoutX → SinoutX Code → Исполнители.`)
-  const signature = createHash('sha256').update(JSON.stringify([slot.provider, slot.model, slot.baseUrl ?? ''])).digest('hex')
-  const next = JSON.stringify({ role: args.role, signature })
-  let pinned = await redis.get(key)
-  if (!pinned) {
-    if (!args.initial) throw new RoutingError(409, 'model_route_expired', 'Маршрут исполнителя истёк. Выдайте новое поручение.')
-    await redis.set(key, next, 'EX', TTL, 'NX')
-    pinned = await redis.get(key)
-  }
-  if (pinned !== next) throw new RoutingError(409, 'model_route_changed', 'Модель или специальность исполнителя изменена. Выдайте новое поручение.')
-  await redis.expire(key, TTL)
+  await pinSelection(routeKey(args,true),JSON.stringify({role:args.role,signature:fingerprint(slot)}),args.initial)
   return slot
+}
+
+// Explicit tiers can opt into the same turn boundary without paying a classifier.
+// Keep the old unkeyed client contract and never cache credentials or price limits.
+export async function pinManualModel(args:RouteIdentity & {tier:ModelTier},slot:ModelIdentity){
+  await pinSelection(routeKey(args),JSON.stringify({manual:true,tier:args.tier,fingerprint:fingerprint(slot)}),args.initial)
 }
 
 // No secrets in Redis. Detect an admin changing the actual model mid-turn;
 // rotating only its key is safe. Never silently switch a pinned conversation.
-const fingerprint = (s: CodeModel) => createHash('sha256').update(JSON.stringify([s.provider, s.model, s.baseUrl ?? ''])).digest('hex')
+const fingerprint = (s: ModelIdentity) => createHash('sha256').update(JSON.stringify([s.provider, s.model, s.baseUrl ?? ''])).digest('hex')
 
 /** Only a client advertising the role-aware task contract can delegate; legacy read-only task is insufficient. */
 export function availableDelegationRoles(tools: unknown): WorkerRole[] {
@@ -136,14 +147,13 @@ export async function resolveAutoModel(args: {
   delegationRoles?: WorkerRole[]
 }): Promise<{ slot: CodeModel; tier: ModelTier; fallback?: 'router_failed'; failureReason?: string }> {
   if (redis.status !== 'ready') throw new RoutingError(503, 'routing_unavailable', 'Автовыбор временно недоступен: нет связи с хранилищем маршрутов. Повторите запрос.')
-  const id = createHash('sha256').update(JSON.stringify([args.userId, args.apiKeyId, [...(args.scope ?? [])].sort(), args.routingKey])).digest('hex')
-  const key = `sinoutx:code-route:${id}`
+  const key = routeKey(args)
   const read = async () => {
     const raw = await redis.get(key)
     if (!raw) return null
     const pinned = JSON.parse(raw) as PinnedRoute
     const slot = getManagedCode(pinned.tier)
-    if (!slot || fingerprint(slot) !== pinned.fingerprint) throw new RoutingError(409, 'model_route_changed', 'Модель этого хода изменена администратором. Начните новый ход.')
+    if (pinned.manual || !slot || fingerprint(slot) !== pinned.fingerprint) throw new RoutingError(409, 'model_route_changed', 'Модель этого хода изменена администратором. Начните новый ход.')
     await redis.expire(key, TTL)
     return { slot, tier: pinned.tier, fallback: pinned.fallback, failureReason: pinned.failureReason }
   }

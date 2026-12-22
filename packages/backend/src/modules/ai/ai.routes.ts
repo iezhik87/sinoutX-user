@@ -1,3 +1,5 @@
+import {projectFocus} from './project-focus.js'
+import {activeJobs,jobRoutes} from './background.js'
 import { FastifyInstance } from 'fastify'
 import { PrismaClient } from '@prisma/client'
 import { z } from 'zod'
@@ -62,6 +64,9 @@ function klingBearerToken(apiKey: string): string {
 }
 
 const chatSchema = z.object({
+  // Omitted by the global sidebar and legacy clients. Null starts a new project conversation.
+  workspaceConversationId: z.string().cuid().nullable().optional(),
+  projectConversationId: z.string().cuid().nullable().optional(),
   messages: z.array(
     z.object({
       role: z.enum(['user', 'assistant']),
@@ -72,13 +77,19 @@ const chatSchema = z.object({
     .object({
       workspaceId: z.string().optional(),
       projectId: z.string().optional(),
+      attachmentId: z.string().cuid().optional(),
+      recentMaterials:z.array(z.string().regex(/^[pf]-[A-Za-z0-9_-]{1,80}$/)).max(5).optional(),
+      officeSuggestions:z.boolean().optional(),
       pageId: z.string().optional(),
       projectName: z.string().optional(),
       pageName: z.string().optional(),
       userLanguage: z.enum(['ru', 'en', 'be']).optional(),
+      projectResume: z.boolean().optional(),
+      writingPreview: z.boolean().optional(),
       projectTemplate: z.string().optional(),
       projectTemplateInstructions: z.string().optional(),
       scopeProjectId: z.string().optional(),
+      canvasId: z.string().cuid().optional(),
       scopeProjectName: z.string().optional(),
       genTasks: z.boolean().optional(),
       genNotes: z.boolean().optional(),
@@ -570,6 +581,17 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
   })
 
   // POST /ai/chat — SSE streaming
+  // Closing a view keeps its answer running. Only an authenticated Stop request cancels it.
+  jobRoutes(fastify,prisma)
+  const runs=new Map<string,{owner:string;controller:AbortController}>()
+  fastify.post('/ai/chat/:runId/stop',async(req,reply)=>{
+    const {runId}=z.object({runId:z.string().uuid()}).parse(req.params)
+    const run=runs.get(runId)
+    if(!run||run.owner!==req.authUser!.id)return reply.code(404).send({error:'Run not found'})
+    run.controller.abort()
+    return {ok:true}
+  })
+
   fastify.post('/ai/chat', {
     config: { rawBody: false },
   }, async (req, reply) => {
@@ -583,6 +605,65 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
     if (context.workspaceId && await denyIfNotMember(prisma, context.workspaceId, req.authUser!.id, reply)) return
     if (context.projectId && await denyIfNoProjectAccess(prisma, context.projectId, req.authUser!.id, reply)) return
 
+    if (context.attachmentId && (!context.projectId || !context.workspaceId ||
+      !await prisma.attachment.findFirst({where:{id:context.attachmentId,projectId:context.projectId,workspaceId:context.workspaceId},select:{id:true}}))) {
+      delete context.attachmentId
+    }
+
+    if(context.canvasId&&(!context.workspaceId||!await prisma.canvas.findFirst({
+      where:{id:context.canvasId,workspaceId:context.workspaceId,projectId:context.projectId??null},select:{id:true},
+    })))return reply.code(404).send({error:'Canvas not found'})
+
+    const projectChat = body.projectConversationId !== undefined
+    const generalChat = body.workspaceConversationId !== undefined
+    if (generalChat && (projectChat || context.projectId != null || context.pageId != null ||
+        context.scopeProjectId != null || context.attachmentId != null || context.projectName ||
+        context.scopeProjectName || context.pageName)) {
+      return reply.code(400).send({error:'Unexpected project context'})
+    }
+    let turn: {conversationId:string; answerId:string} | undefined
+    let messages = body.messages
+    if (projectChat || generalChat) {
+      const {workspaceId}=context
+      const projectId=context.projectId ?? null
+      const question=body.messages.at(-1)
+      if (!workspaceId || question?.role!=='user' || !question.content.trim())
+        return reply.code(400).send({error:'Workspace and question required'})
+      if (projectChat) {
+        if (!projectId) return reply.code(400).send({error:'Project required'})
+        const project=await prisma.project.findFirst({where:{id:projectId,workspaceId},select:{name:true}})
+        if (!project) return reply.code(404).send({error:'Project not found'})
+        context.scopeProjectId=projectId
+        context.scopeProjectName=context.projectName=project.name
+        if(!context.writingPreview&&!context.projectResume&&!context.projectTemplate){
+          await projectFocus(prisma,context,body.context?.recentMaterials??[],
+            req.authVia==='jwt'&&!!body.context?.officeSuggestions)
+        }
+      }
+      const saved=await prisma.$transaction(async tx=>{
+        const now=new Date()
+        const id=generalChat ? body.workspaceConversationId : body.projectConversationId
+        if(id){
+          // Serialize writers on the conversation row. A late answer must stay with its own question.
+          const found=await tx.aiConversation.updateMany({where:{id,projectId,workspaceId},data:{updatedAt:now}})
+          if(!found.count||await tx.aiJob.count({where:{conversationId:id,...activeJobs}}))return null
+        }
+        const conversationId=id??(await tx.aiConversation.create({
+          data:{workspaceId,projectId,title:question.content.trim().slice(0,80)}
+        })).id
+        const history=await tx.aiMessage.findMany({where:{conversationId},
+          orderBy:[{createdAt:'asc'},{id:'asc'}],select:{role:true,content:true}})
+        const start=Date.now()
+        await tx.aiMessage.create({data:{conversationId,role:'user',content:question.content,createdAt:new Date(start)}})
+        const answer=await tx.aiMessage.create({data:{conversationId,role:'assistant',content:'',createdAt:new Date(start+1)}})
+        return {conversationId,answerId:answer.id,history}
+      })
+      if(!saved)return reply.code(404).send({error:'Conversation not found'})
+      turn={conversationId:saved.conversationId,answerId:saved.answerId}
+      messages=[...saved.history.flatMap(m=>m.content && (m.role==='user'||m.role==='assistant')
+        ? [{role:m.role as 'user'|'assistant',content:m.content}] : []), question]
+    }
+
     // Set SSE headers before any response
     reply.hijack()
     const raw = reply.raw
@@ -593,14 +674,74 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
       'X-Accel-Buffering': 'no',
     })
 
-    // Chat history is persisted by the conversation API. Project memory only
-    // receives explicit, durable notes via update_project_memory.
+    // Keep persistence on the server even if the project tab is closed during generation.
+    let answer=''
+    let terminal=''
+    let completed=false
+    if (projectChat) context.projectReads=[]
+    const tools:{name:string;status:string;attachmentId?:string;reads?:ChatContext['projectReads']}[]=[]
+    const emit=(chunk:string)=>{if(!raw.destroyed && !raw.writableEnded)raw.write(chunk)}
+    const event=(type:string,text:string)=>'data: '+JSON.stringify({type,text})+'\n\n'
+    const runId=randomUUID()
+    const controller=new AbortController()
+    context.stopSignal=controller.signal
+    runs.set(runId,{owner:req.authUser!.id,controller})
+    if(turn)emit(event('conversation',turn.conversationId))
+    emit(event('run',runId))
     try {
-      for await (const chunk of streamChat(body.messages, context, prisma, req.authVia === 'jwt')) raw.write(chunk)
+      for await (const chunk of streamChat(messages, context, prisma, req.authVia === 'jwt')) {
+        if(controller.signal.aborted)break
+        if(turn && chunk.startsWith('data: ')){
+          const part=JSON.parse(chunk.slice(6))
+          if(part.type==='text')answer+=part.text??''
+          if(part.type==='tool_done'||part.type==='tool_error')tools.push({name:part.tool,status:part.type==='tool_done'?'done':'error'})
+          if(part.type==='done'||part.type==='error'){completed=part.type==='done';terminal=chunk;continue}
+        }
+        emit(chunk)
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      raw.write(`data: ${JSON.stringify({ type: 'error', text: msg })}\n\n`)
+      completed=false
+      terminal=event('error',err instanceof Error ? err.message : String(err))
     } finally {
+      runs.delete(runId)
+      if(controller.signal.aborted){
+        const note=context.userLanguage==='en'?'Stopped at your request. Completed actions are kept.'
+          :context.userLanguage==='be'?'Спынена па вашым запыце. Выкананыя дзеянні захаваны.'
+          :'Остановлено по вашему запросу. Выполненные действия сохранены.'
+        const text='\n\n'+note
+        answer+=text
+        emit(event('stopped',note))
+        emit(event('text',text))
+        terminal=event('done','')
+      }
+      if(turn){
+        if(projectChat&&context.projectReads?.length){
+          tools.push({name:'project_reads',status:'done',reads:context.projectReads})
+          emit(event('project_reads',JSON.stringify(context.projectReads)))
+        }
+        const suggested=context.officeSuggestion?.attachmentId
+        if(suggested&&!controller.signal.aborted&&completed){
+          const tool=tools.find(t=>t.name==='suggest_office_edit'&&t.status==='done')
+          if(tool){
+            tool.attachmentId=suggested
+            emit(event('office_suggestion',suggested))
+          }
+        }
+        try {
+          await prisma.$transaction([
+            prisma.aiMessage.update({where:{id:turn.answerId},data:{
+              content:answer || (context.userLanguage==='en'?'No response received.':context.userLanguage==='be'?'Адказ не атрыманы.':'Ответ не получен.'),
+              toolCalls:tools.length?tools:undefined,
+            }}),
+            prisma.aiConversation.update({where:{id:turn.conversationId},data:{updatedAt:new Date()}}),
+          ])
+          terminal ||= event('done','')
+        } catch(err) {
+          req.log.error({err},'Could not save project reply')
+          terminal=event('save_failed','')
+        }
+      }
+      if(terminal)emit(terminal)
       raw.end()
     }
   })
@@ -609,15 +750,22 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
 
   // List conversations for a project or workspace
   fastify.get('/ai/conversations', async (req, reply) => {
-    const { projectId, workspaceId } = req.query as { projectId?: string; workspaceId?: string }
+    const { projectId, workspaceId, scope, q } = z.object({
+      projectId:z.string().min(1).optional(), workspaceId:z.string().min(1).optional(),
+      scope:z.literal('general').optional(), q:z.string().trim().max(150).optional(),
+    }).parse(req.query)
+    if(scope && projectId)return reply.code(400).send({error:'Conflicting scope'})
     if (!workspaceId && !projectId) return reply.status(400).send({ error: 'workspaceId or projectId required' })
-    // Always show ALL conversations for the workspace regardless of project context
-    const resolvedWorkspaceId = workspaceId ?? (projectId
-      ? (await prisma.aiConversation.findFirst({ where: { projectId }, select: { workspaceId: true } }))?.workspaceId
-      : undefined)
-    if (!resolvedWorkspaceId) return reply.status(400).send({ error: 'workspaceId required' })
+    const project=projectId?await prisma.project.findUnique({where:{id:projectId,trashedAt:null},select:{workspaceId:true}}):null
+    if(projectId&&(!project||workspaceId&&project.workspaceId!==workspaceId))return reply.code(404).send({error:'Project not found'})
+    const resolvedWorkspaceId=workspaceId??project!.workspaceId
     if (await denyIfNotMember(prisma, resolvedWorkspaceId, req.authUser!.id, reply)) return
-    const where = { workspaceId: resolvedWorkspaceId }
+    const match = {contains:q,mode:'insensitive' as const}
+    const where = {
+      workspaceId:resolvedWorkspaceId, projectId:scope==='general'?null:projectId,
+      AND:[{OR:[{projectId:null},{project:{trashedAt:null}}]}],
+      ...(q ? {OR:[{title:match},{messages:{some:{content:match}}}]} : {}),
+    }
     const conversations = await prisma.aiConversation.findMany({
       where,
       orderBy: { updatedAt: 'desc' },
@@ -630,12 +778,16 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
   fastify.get('/ai/conversations/:id', async (req, reply) => {
     const { id } = req.params as { id: string }
     const conv = await prisma.aiConversation.findUnique({
-      where: { id },
-      include: { messages: { orderBy: { createdAt: 'asc' } } },
+      where: { id, OR:[{projectId:null},{project:{trashedAt:null}}] },
+      include: { messages: { orderBy: [{ createdAt: 'asc' }, { id:'asc' }] } },
     })
     if (!conv) return reply.status(404).send({ error: 'Not found' })
     if (await denyIfNotMember(prisma, conv.workspaceId, req.authUser!.id, reply)) return
-    return conv
+    const job=await prisma.aiJob.findFirst({where:{conversationId:id,...activeJobs},
+      select:{id:true,userId:true,status:true,steps:true,attempts:true,cancelRequested:true}})
+    const background=job?{id:job.id,status:job.status,steps:job.steps,attempts:job.attempts,
+      stopping:job.cancelRequested,canStop:job.userId===req.authUser!.id}:null
+    return {...conv,background}
   })
 
   // Create conversation
@@ -646,13 +798,31 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
     // Validate projectId exists to avoid FK violation
     let validProjectId: string | null = null
     if (projectId) {
-      const exists = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } })
-      validProjectId = exists ? projectId : null
+      const exists = await prisma.project.findFirst({ where: { id: projectId,workspaceId,trashedAt:null }, select: { id: true } })
+      if(!exists)return reply.code(404).send({error:'Project not found'})
+      validProjectId = projectId
     }
     const conv = await prisma.aiConversation.create({
       data: { workspaceId, projectId: validProjectId, title: title ?? 'Новый чат' },
     })
     return conv
+  })
+
+  // Move the thread in place, preserving message ids and timestamps.
+  fastify.post('/ai/conversations/:id/move', async (req, reply) => {
+    const {id} = req.params as {id:string}
+    const {workspaceId,projectId} = z.object({workspaceId:z.string().min(1),projectId:z.string().min(1)}).parse(req.body)
+    if (await denyIfNotMember(prisma, workspaceId, req.authUser!.id, reply)) return
+    const project=await prisma.project.findFirst({
+      where:{id:projectId,workspaceId,isModule:false,isSystem:false,status:{not:'ARCHIVED'}},select:{id:true},
+    })
+    if(!project)return reply.code(404).send({error:'Project not found'})
+    const result=await prisma.aiConversation.updateMany({
+      where:{id,workspaceId,projectId:null,jobs:{none:activeJobs}},
+      data:{projectId,updatedAt:new Date()},
+    })
+    if(!result.count)return reply.code(404).send({error:'General conversation not found'})
+    return {id,projectId}
   })
 
   // Update conversation title
@@ -672,7 +842,7 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
     const conv = await prisma.aiConversation.findUnique({ where: { id }, select: { workspaceId: true } })
     if (!conv) return reply.status(404).send({ error: 'Not found' })
     if (await denyIfNotMember(prisma, conv.workspaceId, req.authUser!.id, reply)) return
-    await prisma.aiConversation.delete({ where: { id } })
+    if(!(await prisma.aiConversation.deleteMany({where:{id,jobs:{none:activeJobs}}})).count)return reply.code(409).send({error:'job_active'})
     return { ok: true }
   })
 
@@ -683,16 +853,19 @@ export async function aiRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
     if (!convCheck) return reply.status(404).send({ error: 'Not found' })
     if (await denyIfNotMember(prisma, convCheck.workspaceId, req.authUser!.id, reply)) return
     const { messages } = req.body as { messages: { role: string; content: string; toolCalls?: unknown }[] }
-    await prisma.aiMessage.createMany({
-      data: messages.map((m) => ({
-        conversationId: id,
-        role: m.role,
-        content: m.content,
-        toolCalls: m.toolCalls ? (m.toolCalls as object) : undefined,
-      })),
+    const appended=await prisma.$transaction(async tx=>{
+      // Take the same conversation lock as the foreground and background submitters.
+      await tx.aiConversation.update({where:{id},data:{updatedAt:new Date()}})
+      if(await tx.aiJob.count({where:{conversationId:id,...activeJobs}}))return false
+      await tx.aiMessage.createMany({
+        data: messages.map(m=>({
+          conversationId:id,role:m.role,content:m.content,
+          toolCalls:m.toolCalls?(m.toolCalls as object):undefined,
+        })),
+      })
+      return true
     })
-    // Touch updatedAt
-    await prisma.aiConversation.update({ where: { id }, data: {} })
+    if(!appended)return reply.code(409).send({error:'job_active'})
     return { ok: true }
   })
 

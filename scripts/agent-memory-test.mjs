@@ -189,6 +189,7 @@ try {
   const originalFetch=globalThis.fetch
   const selectors=[]
   const requests=[]
+  const offered=[]
   let nextTool
   let embeddingCalls=0
   globalThis.fetch=async (url,init)=>{
@@ -211,6 +212,7 @@ try {
       return Response.json({choices:[{message:{content:'{"keep":[0,99],"facts":[{"text":"Invented","kind":"core"}]}'}}]})
     }
     requests.push(body.messages)
+    offered.push(body.tools ?? [])
     const tool=nextTool
     nextTool=undefined
     const delta=tool ? {tool_calls:[{index:0,id:'test',type:'function',function:{name:tool.name,arguments:JSON.stringify(tool.args)}}]} : {content:'Проверено'}
@@ -239,6 +241,19 @@ try {
     assert.equal(selectors.length,1)
     await say('Запомни: всегда отвечай кратко.',telegram,{name:'remember',args:{kind:'core',key:'Стиль',content:'Отвечай кратко'}})
     assert.equal((await request('?kind=core')).items[0].data.content,'Отвечай кратко')
+    await db.projectBrief.create({data:{projectId:project.id,goal:'Brief-check-1214',stage:'Test',blocker:'',nextStep:'Check UI'}})
+    await db.projectDecision.createMany({data:[
+      {projectId:project.id,text:'Selected-choice',reason:'Stable'},
+      {projectId:project.id,text:'Retired-choice',reason:'Stale',archivedAt:new Date()},
+      {projectId:second.id,text:'Foreign-choice',reason:'Other'},
+    ]})
+    await say('На чём остановились?',{...base,projectResume:true,scopeProjectId:project.id})
+    assert.equal(offered.at(-1).length,0)
+    const resume = requests.at(-1)[0].content
+    assert.match(resume,/Brief-check-1214/)
+    assert.match(resume,/Selected-choice/)
+    assert.doesNotMatch(resume,/Retired-choice|Foreign-choice/)
+    console.log('PASS project resume request sees current decisions only')
     await say('Меня зовут Алексей.',base,{name:'update_project_memory',args:{content:'Имя: Алексей'}})
     await say('В проекте решили использовать SQLite.',base,{name:'update_project_memory',args:{content:'Используем SQLite'}})
     const after=projectContext((await db.page.findUniqueOrThrow({where:{id:pages[0].id}})).content)
@@ -285,6 +300,28 @@ try {
     assert.doesNotMatch(JSON.stringify(messages),/CIPHERTEXT|личный черновик|старые данные/)
     await say('Что решил архитектор?',{...base,projectId:second.id})
     assert.doesNotMatch(requests.at(-1)[0].content,/протокол Орион/)
+    // The competing fact is outside the lexical results and limit=1.
+    const rival=await db.collectionRecord.create({data:{collectionId:factsId,data:{text:'Timezone: Lisbon'}}})
+    await db.collectionRecord.createMany({data:[
+      {collectionId:factsId,data:{text:'Часовой пояс: Tokyo',source:'user'}},
+      {collectionId:factsId,data:{text:'Часовой пояс: Madrid',topic:'code:hidden'}},
+    ]})
+    const lookupZone=async()=>{
+      await say('Tokyo',base,{name:'recall',args:{query:'Tokyo',limit:1}})
+      const msgs=requests.at(-1)
+      return [msgs[0].content,msgs.find(m=>m.role==='tool').content]
+    }
+    const [contested,manual]=await lookupZone()
+    assert.match(contested,/\[CONFLICT\][^\n]*Tokyo/)
+    assert.match(manual,/"_review":\s*"conflict"/)
+    assert.match(manual,/"source":\s*"user"/)
+    assert.doesNotMatch(manual,/Lisbon|Madrid/)
+    await db.collectionRecord.update({where:{id:rival.id},data:{data:{...rival.data,_superseded:'2026-02-01'}}})
+    const [corrected,checked]=await lookupZone()
+    assert.match(corrected,/Часовой пояс: Tokyo/)
+    assert.doesNotMatch(corrected,/\[CONFLICT\][^\n]*Tokyo/)
+    assert.doesNotMatch(checked,/"_review":\s*"conflict"/)
+    console.log('PASS conflict outside recall limit and correction after superseding')
     const currentUser=await db.user.findUniqueOrThrow({where:{id:user.id}})
     await db.user.update({where:{id:user.id},data:{aiSettings:{...currentUser.aiSettings,
       embeddings:{provider:'local',model:'fixture',baseUrl:provider}}}})
@@ -296,6 +333,20 @@ try {
     assert.doesNotMatch(fallback,/предпочитает схемы/)
     const {rankMemories,recallExcerpt}=await import('../packages/backend/dist/lib/memoryRanking.js')
     const sample=(id,text,age=0)=>({id,collectionId:'facts',updatedAt:new Date(Date.now()-age*86400000),data:{text}})
+    const {memoryIssues}=await import('../packages/backend/dist/modules/ai/memoryQuality.js')
+    const stale=memoryIssues([sample('a','Кофе',200),sample('b','Кофе',210)])
+    assert.equal(stale.get('a').issue,'duplicate')
+    assert.equal(stale.get('a').stale,true)
+    const card=(id,name,attributes)=>({...sample(id,''),collectionId:'entities',data:{name,attributes}})
+    const cards=[card('a','Иван Петров','Архитектор'),card('b','ИВАН  Петров','Юрист'),sample('f','Иван Петров предпочитает схемы')]
+    const related=q=>rankMemories(cards,q,[],5,{entityId:'entities',proactive:true})
+    assert.deepEqual(related('Архитектор').map(r=>r.row.id),['a'])
+    assert.equal(related('Архитектор')[0].linkName,'')
+    cards[1].data.name='Иван Сидоров'
+    assert.ok(related('Иван').every(r=>!r.linkName))
+    assert.equal(related('Иван Петров')[0].linkName,'Иван Петров')
+    assert.ok(related('Архитектор').some(r=>r.row.id==='f'))
+    console.log('PASS stale duplicates and ambiguous entity links')
     const options={proactive:true}
     const candidates=[sample('old','Минск, офис 1',300),sample('new','Минск, офис 2'),sample('other','Пинск')]
     assert.deepEqual(rankMemories(candidates,'В Минске',[],2,options).map(d=>d.row.id),['new','old'])

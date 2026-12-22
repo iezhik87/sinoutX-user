@@ -152,7 +152,7 @@ export async function recordProtectedUsage(prisma: PrismaClient, origin: UsageOr
     const available = Math.max(0, user.balanceMicroUsd - await held(tx, origin.userId!))
     const charged = Math.min(cost.chargedMicroUsd, available)
     await tx.aiUsage.create({ data: { workspaceId: origin.workspaceId ?? null, userId: origin.userId, provider: origin.provider, model: origin.model,
-      source: origin.source ?? 'chat', managed: true, inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens,
+      jobId: origin.jobId, source: origin.source ?? 'chat', managed: true, inputTokens: usage.inputTokens, cachedInputTokens: usage.cachedInputTokens,
       outputTokens: usage.outputTokens, calls: usage.calls, costMicroUsd: cost.costMicroUsd, chargedMicroUsd: charged } })
     const result = await tx.user.update({ where: { id: origin.userId! }, data: { balanceMicroUsd: { decrement: charged } }, select: { balanceMicroUsd: true } })
     if (charged < cost.chargedMicroUsd) console.error('[budget] unreserved usage shortfall', origin.userId, cost.chargedMicroUsd - charged)

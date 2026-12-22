@@ -117,6 +117,8 @@ const envSchema = z.object({
   SMTP_PASS: z.string().optional(),
   SMTP_FROM: z.string().optional(),
   APP_URL: z.string().url().optional(),
+  GMAIL_CLIENT_ID: z.string().optional(),
+  GMAIL_CLIENT_SECRET: z.string().optional(),
 
   // NOWPayments crypto billing (optional — only needed for in-app license purchase)
   NOWPAYMENTS_API_KEY: z.string().optional(),

@@ -14,7 +14,7 @@ export interface ModelFilters {
   maxCompletion: string
   price: 'any' | 'free' | 'paid' | 'known' | 'unknown'
   benchmarkTask: BenchmarkTask
-  benchmarkPresence: 'any' | 'scored' | 'unscored'
+  benchmarkPresence: 'any' | 'scored' | 'unscored' | 'competitive'
   minScore: string
 }
 export const emptyModelFilters = (): ModelFilters => ({ tags: [], minContext: '', maxPrompt: '', maxCompletion: '', price: 'any', benchmarkTask: 'overall', benchmarkPresence: 'any', minScore: '' })
@@ -22,6 +22,8 @@ export const MODEL_TAGS = ['text', 'coding', 'reasoning', 'tools', 'vision', 'im
 
 export function matchesModelFilters(model: FilterableModel, filters: ModelFilters): boolean {
   const benchmark = taskBenchmark(model, filters.benchmarkTask)
+  if (filters.benchmarkPresence === 'competitive' && (!benchmark || model.benchmark?.stale ||
+    [model.promptPer1M,model.completionPer1M].some(n=>n===null || !Number.isFinite(n) || n<0))) return false
   if (filters.benchmarkPresence === 'scored' && !benchmark) return false
   if (filters.benchmarkPresence === 'unscored' && benchmark) return false
   if (filters.minScore !== '' && (!Number.isFinite(Number(filters.minScore)) || Number(filters.minScore) < 0 || Number(filters.minScore) > 100 || !benchmark || benchmark.score < Number(filters.minScore))) return false
@@ -49,4 +51,21 @@ export function compareModelPrice(a: FilterableModel, b: FilterableModel, basis:
   const x = modelPrice(a, basis), y = modelPrice(b, basis)
   if (x === null || y === null) return x === y ? a.id.localeCompare(b.id) : x === null ? 1 : -1
   return (descending ? y - x : x - y) || a.id.localeCompare(b.id)
+}
+
+// Compare only models available after provider, text, capability and budget filters.
+// Never assume a prompt/completion ratio or compare different benchmark releases.
+export function filterCatalog<T>(models:T[], filters:ModelFilters, info:(entry:T)=>FilterableModel):T[] {
+  const filtered=models.filter(entry=>matchesModelFilters(info(entry),filters))
+  if(filters.benchmarkPresence!=='competitive')return filtered
+  const rows=filtered.map(entry=>{
+    const m=info(entry)
+    return {entry,source:m.benchmark!.source,release:m.benchmark!.release,
+      input:m.promptPer1M!,output:m.completionPer1M!,score:taskBenchmark(m,filters.benchmarkTask)!.score}
+  })
+  return rows.filter(m=>!rows.some(other=>
+    m.release===other.release && m.source===other.source &&
+    other.input<=m.input && other.output<=m.output && other.score>=m.score &&
+    (other.input<m.input || other.output<m.output || other.score>m.score)
+  )).map(m=>m.entry)
 }

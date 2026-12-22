@@ -9,7 +9,7 @@ export class ProjectService {
 
   async listByWorkspace(workspaceId: string) {
     return this.prisma.project.findMany({
-      where: { workspaceId },
+      where: { workspaceId, trashedAt:null },
       orderBy: { position: 'asc' },
       include: {
         _count: {
@@ -25,12 +25,12 @@ export class ProjectService {
 
   async getById(id: string) {
     return this.prisma.project.findUnique({
-      where: { id },
+      where: { id, trashedAt:null },
       include: {
         pages: {
           where: { isDeleted: false, isMemory: false },
           orderBy: { position: 'asc' },
-          select: { id: true, title: true, icon: true, position: true, type: true, parentPageId: true },
+          select: { id: true, title: true, icon: true, position: true, type: true, parentPageId: true, updatedAt: true },
         },
         boards: { select: { id: true, name: true } },
         _count: {
@@ -58,35 +58,48 @@ export class ProjectService {
   }
 
   async update(id: string, data: UpdateProjectInput) {
-    return this.prisma.project.update({ where: { id }, data })
+    return this.prisma.project.update({ where: { id,trashedAt:null }, data })
   }
 
-  async delete(id: string) {
+  async delete(id: string, keepFiles = false, expiredAt?:Date) {
     // Collect everything tied to the project up front.
     // Pages/tasks (and boards/events/budget) are removed by the DB FK cascade,
     // but notes & attachments use ON DELETE SET NULL — so they'd be orphaned,
     // not deleted. We delete them explicitly here (and purge MinIO + Meili),
     // so removing a project removes ALL of its content.
-    const project = await this.prisma.project.findUnique({ where: { id }, select: { workspaceId: true, moduleId: true } })
-    if (project?.moduleId === 'memory') throw Object.assign(new Error('Protected agent memory'), { statusCode: 409 })
-    const [pages, tasks, notes, attachments] = await Promise.all([
-      this.prisma.page.findMany({ where: { projectId: id }, select: { id: true } }),
-      this.prisma.task.findMany({ where: { projectId: id }, select: { id: true } }),
-      this.prisma.note.findMany({ where: { projectId: id }, select: { id: true } }),
-      this.prisma.attachment.findMany({ where: { projectId: id }, select: { id: true, storagePath: true, thumbnailPath: true } }),
-    ])
+    const project = await this.prisma.project.findUnique({ where: { id }, select: { workspaceId: true, moduleId: true, isSystem:true } })
+    if (project?.isSystem || project?.moduleId === 'memory') throw Object.assign(new Error('Protected system project'), { statusCode: 409 })
+    const {result,pages,tasks,notes,attachments}=await this.prisma.$transaction(async tx=>{
+      if(expiredAt){
+        // Lock and check the exact generation before touching any related records.
+        const locked=await tx.project.updateMany({where:{id,trashedAt:expiredAt,status:'ARCHIVED',isSystem:false,isModule:false},data:{status:'ARCHIVED'}})
+        if(!locked.count)throw new Error('Project trash state changed')
+        await tx.canvas.deleteMany({where:{projectId:id}})
+        if(await tx.attachment.count({where:{projectId:id}}))throw new Error('Unexpected files in trashed project')
+      }
+      const [pages, tasks, notes, attachments] = await Promise.all([
+        tx.page.findMany({ where: { projectId: id }, select: { id: true } }),
+        tx.task.findMany({ where: { projectId: id }, select: { id: true } }),
+        tx.note.findMany({ where: { projectId: id }, select: { id: true } }),
+        keepFiles ? [] : tx.attachment.findMany({ where: { projectId: id }, select: { id: true, storagePath: true, thumbnailPath: true, revisions:{select:{storagePath:true}} } }),
+      ])
 
-    // Delete the project's notes & attachments (FK is SET NULL, so do it by projectId BEFORE the project is gone).
-    await this.prisma.note.deleteMany({ where: { projectId: id } })
-    await this.prisma.attachment.deleteMany({ where: { projectId: id } })
+      // Delete the project's notes & attachments (FK is SET NULL, so do it by projectId BEFORE the project is gone).
+      await tx.note.deleteMany({ where: { projectId: id } })
+      if (keepFiles) await tx.attachment.updateMany({where:{projectId:id},data:{pageId:null,projectId:null}})
+      else await tx.attachment.deleteMany({ where: { projectId: id } })
 
-    // Remove the project — cascades pages, tasks, boards, calendar events, budget.
-    const result = await this.prisma.project.delete({ where: { id } })
+      // Remove the project — cascades pages, tasks, boards, calendar events, budget.
+      const result = await tx.project.delete({ where: { id } })
+
+      return {result,pages,tasks,notes,attachments}
+    },{isolationLevel:'Serializable'})
 
     // Best-effort cleanup of external stores (never block deletion on these).
     for (const a of attachments) {
       if (a.storagePath) deleteFile(a.storagePath).catch(() => {})
       if (a.thumbnailPath) deleteFile(a.thumbnailPath).catch(() => {})
+      for (const revision of a.revisions) deleteFile(revision.storagePath).catch(() => {})
     }
     if (pages.length) meili.index(INDEX_PAGES).deleteDocuments(pages.map((p) => p.id)).catch(() => {})
     if (tasks.length) meili.index(INDEX_TASKS).deleteDocuments(tasks.map((t) => t.id)).catch(() => {})
@@ -97,6 +110,7 @@ export class ProjectService {
     // files would otherwise leave nodes that point at nothing.
     if (project?.workspaceId) {
       const deletedIds = new Set<string>([
+        id,
         ...pages.map((p) => p.id),
         ...tasks.map((t) => t.id),
         ...notes.map((n) => n.id),
@@ -108,7 +122,8 @@ export class ProjectService {
         const kept = nodes.filter((n) => {
           const data = (n.data ?? {}) as Record<string, unknown>
           const entityId = data.entityId as string | undefined
-          return !(entityId && deletedIds.has(entityId))
+          return !(entityId && deletedIds.has(entityId)) &&
+            !(data.projectId===id && (n.type==='decision'||n.type==='event'))
         })
         if (kept.length !== nodes.length) {
           const keptIds = new Set(kept.map((n) => n.id as string))

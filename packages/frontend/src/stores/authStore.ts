@@ -12,6 +12,7 @@ export interface AuthUser {
    *  be undefined until the me() refresh lands. Used to gate the new-user tour. */
   createdAt?: string
   /** Set when a cloud bill went unpaid: reads work, writes are refused. */
+  setupStep?: number
   frozenAt?: string | null
 }
 

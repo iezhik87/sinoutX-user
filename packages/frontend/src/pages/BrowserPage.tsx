@@ -112,7 +112,7 @@ export function BrowserPage() {
           ref={iframeRef}
           src={url}
           onLoad={onLoad}
-          title="Браузер"
+          title={t.sidebar.browser}
           className="w-full h-full border-0"
           sandbox="allow-forms allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
         />

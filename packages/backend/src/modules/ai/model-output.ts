@@ -85,7 +85,7 @@ export function claimAnswerRecovery(budget?: { used: boolean }): boolean {
   return true
 }
 
-export const PLAIN_ANSWER_INSTRUCTION = '\n[Answer recovery]\nThe previous response contained internal tool protocol instead of a complete user-facing answer. All actions are now disabled. Use only the original question and the evidence already collected above. Give the best supported final answer in the user language; clearly state missing evidence. Do not request or imitate tools, output native control tokens, reveal internal protocol or claim an unexecuted calculation was executed. Do not repeat the search.\n'
+export const PLAIN_ANSWER_INSTRUCTION = '\n[Answer recovery]\nThe previous response was empty or contained internal tool protocol instead of a complete user-facing answer. All actions are now disabled. Use only the original question and the evidence already collected above. Give the best supported final answer in the user language; clearly state missing evidence. Do not request or imitate tools, output native control tokens, reveal internal protocol or claim an unexecuted calculation was executed. Do not repeat the search.\n'
 
 export function failedAnswerRecovery(language = 'ru'): string {
   return ({ ru: '\n\nНе удалось получить корректный итоговый ответ модели. Выполнение новых действий остановлено.',

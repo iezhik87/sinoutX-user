@@ -32,8 +32,14 @@
 .sx-home .home-send:enabled:hover {color:white;filter:brightness(1.15)}
 .home-heading {margin:0 0 13px;font-size:13px;color:var(--quiet)}
 .home-cards,.home-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
-.home-card {overflow:hidden;transition:box-shadow .18s,border-color .18s}
-.home-card:hover {border-color:var(--accent);box-shadow:0 5px 14px #44339919}
+.home-project {position:relative;overflow:hidden;transition:box-shadow .18s,border-color .18s}
+.home-card {display:block}
+.home-pin {position:absolute;top:10px;right:10px;width:34px;height:34px;border-radius:50%;color:white;background:#12112576;backdrop-filter:blur(8px)}
+.sx-home .home-pin:is([aria-pressed=true],:enabled:hover) {background:white;color:#423093}
+.home-links {display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 15px;border-top:1px solid var(--border-subtle);font-size:12px;color:var(--quiet)}
+.home-links :is(a,button) {display:inline-flex;align-items:center;gap:5px;min-height:42px}
+.home-links button {color:var(--accent);font-weight:550}
+.home-project:hover {border-color:var(--accent);box-shadow:0 5px 14px #44339919}
 .home-copy {padding:13px 17px 15px}
 .home-copy p {margin:3px 0 8px}
 .home-cover {height:84px;position:relative;overflow:hidden;background:linear-gradient(120deg,#302574,#8667f8 70%,#c8a9ff);color:white;padding:18px;display:flex;align-items:center}
@@ -75,6 +81,12 @@
   .home-grid,.home-cards {grid-template-columns:minmax(0,1fr);gap:12px}
   .home-card {display:grid;grid-template-columns:76px minmax(0,1fr)}
   .home-copy {padding:10px 14px;min-width:0}
+  .home-pin {top:4px;right:4px;background:var(--tint);color:var(--quiet);width:38px;height:38px}
+  .sx-home .home-pin[aria-pressed=true] {background:var(--accent);color:white}
+  .home-copy .home-line {padding-right:32px}
+  .home-copy .home-line svg {display:none}
+  .home-links {padding:0 12px;flex-wrap:wrap}
+  .home-heading {flex-wrap:wrap}
   .home-copy p {margin:1px 0}
   .home-cover {height:100%;justify-content:center}
   .home-cover:after {opacity:.45}
@@ -87,3 +99,6 @@
   .sx-home h2,.sx-home h3 {font-size:15px}
   .home-hero {font-size:12px}
 }
+
+.home-grid .home-panel:only-child {grid-column:1/-1}
+.home-grid .home-panel[data-panel=day]:first-child:nth-last-child(3) {grid-row:span 2}

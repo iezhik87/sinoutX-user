@@ -29,9 +29,10 @@ const PAGE_FONTS = [
 
 const PAGE_FONT_SIZES = [12, 13, 14, 15, 16, 17, 18, 20]
 
-export function PageEditorPage() {
+export function PageEditorPage({ embeddedId }: { embeddedId?: string } = {}) {
   const { language } = useLanguageStore()
-  const { pageId } = useParams<{ pageId: string }>()
+  const params = useParams<{ pageId: string }>()
+  const pageId = embeddedId ?? params.pageId
   const navigate = useNavigate()
   const qc = useQueryClient()
   const t = useT()
@@ -51,6 +52,12 @@ export function PageEditorPage() {
       return isEmpty ? 4000 : false
     },
   })
+
+  const [restrictedPage, setRestrictedPage] = useState<string | null>(null)
+  const canEdit = page?.canEdit === true && restrictedPage !== pageId
+  const handleAccessChange = useCallback((allowed: boolean) => {
+    setRestrictedPage(allowed ? null : pageId ?? null)
+  }, [pageId])
 
   const { currentWorkspaceId, setCurrentProject } = useWorkspaceStore()
 
@@ -159,13 +166,33 @@ export function PageEditorPage() {
     onError: () => setSaveStatus('unsaved'),
   })
 
+  // Switching tabs must not drop a title change followed by a content edit.
+  const pending = useRef<{ title?: string; content?: Record<string, unknown> }>({})
+  useEffect(() => () => {
+    if (autosaveTimer.current) clearTimeout(autosaveTimer.current)
+    const changes = pending.current
+    pending.current = {}
+    if (pageId && Object.keys(changes).length) {
+      void pageApi.update(pageId, changes).then(saved => {
+        qc.invalidateQueries({queryKey: ['pages','tree',saved.projectId]})
+        qc.invalidateQueries({queryKey: ['page',pageId]})
+      }).catch(() => window.alert(t.common.error))
+    }
+  }, [pageId, qc])
+
   const scheduleAutosave = useCallback(
     (data: { title?: string; content?: Record<string, unknown> }) => {
+      if (!canEdit) return
       setSaveStatus('unsaved')
       if (autosaveTimer.current) clearTimeout(autosaveTimer.current)
-      autosaveTimer.current = setTimeout(() => savePage.mutate(data), AUTOSAVE_DELAY)
+      pending.current = { ...pending.current, ...data }
+      autosaveTimer.current = setTimeout(() => {
+        const changes = pending.current
+        pending.current = {}
+        savePage.mutate(changes)
+      }, AUTOSAVE_DELAY)
     },
-    [savePage],
+    [savePage, canEdit],
   )
 
   const handleTitleChange = (value: string) => {
@@ -238,7 +265,7 @@ export function PageEditorPage() {
           <div className="max-w-4xl mx-auto px-4 sm:px-6 relative">
             {prevPage && (
               <button
-                onClick={() => navigate(`/pages/${prevPage.id}`)}
+                onClick={() => navigate(embeddedId ? '?item=p-' + prevPage.id : '/pages/' + prevPage.id)}
                 title={prevPage.title || t.pages.untitled}
                 className="absolute pointer-events-auto flex items-center justify-center w-8 h-14 rounded-r-xl transition-all opacity-25 hover:opacity-100"
                 style={{ right: '100%', top: 0, marginRight: '6px', background: 'var(--bg-elevated)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
@@ -248,7 +275,7 @@ export function PageEditorPage() {
             )}
             {nextPage && (
               <button
-                onClick={() => navigate(`/pages/${nextPage.id}`)}
+                onClick={() => navigate(embeddedId ? '?item=p-' + nextPage.id : '/pages/' + nextPage.id)}
                 title={nextPage.title || t.pages.untitled}
                 className="absolute pointer-events-auto flex items-center justify-center w-8 h-14 rounded-l-xl transition-all opacity-25 hover:opacity-100"
                 style={{ left: '100%', top: 0, marginLeft: '6px', background: 'var(--bg-elevated)', border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
@@ -316,7 +343,7 @@ export function PageEditorPage() {
             )}
           </div>
 
-          <textarea
+          <textarea readOnly={!canEdit}
             value={title}
             onChange={(e) => handleTitleChange(e.target.value)}
             placeholder={t.pages.untitled}
@@ -351,7 +378,7 @@ export function PageEditorPage() {
                   {page.children.map((c) => (
                     <button
                       key={c.id}
-                      onClick={() => navigate(`/pages/${c.id}`)}
+                      onClick={() => navigate(embeddedId ? '?item=p-' + c.id : '/pages/' + c.id)}
                       className="flex items-center gap-2 px-3 py-2 rounded-lg text-left hover:bg-black/5 transition-colors"
                       style={{ color: 'var(--text-secondary)' }}
                     >
@@ -371,7 +398,7 @@ export function PageEditorPage() {
             key={pageId}
             pageId={pageId!}
             content={editorContent}
-            editable={true}
+            editable={canEdit} onAccessChange={handleAccessChange}
             projectId={page?.projectId ?? undefined}
             onChange={(c) => scheduleAutosave({ content: c })}
             onRequestEntityCreate={(type) => setEntityModal(type)}
@@ -425,9 +452,9 @@ export function PageEditorPage() {
         {/* Minimal floating toolbar */}
         <div className="sticky top-0 z-10 flex items-center justify-between px-6 py-2 border-b border-slate-800/60" style={{ background: 'var(--bg-app)' }}>
           <span className="text-xs text-slate-600">
-            {saveStatus === 'saving' && t.pages.saving}
-            {saveStatus === 'saved' && t.pages.saved}
-            {saveStatus === 'unsaved' && t.pages.unsaved}
+            {canEdit && saveStatus === 'saving' && t.pages.saving}
+            {!canEdit ? t.pages.viewOnly : saveStatus === 'saved' && t.pages.saved}
+            {canEdit && saveStatus === 'unsaved' && t.pages.unsaved}
           </span>
           <div className="flex items-center gap-2">
             <select
@@ -457,7 +484,7 @@ export function PageEditorPage() {
         </div>
         <div className="max-w-3xl mx-auto px-4 sm:px-8 py-8">
           <div className="page-document px-6 sm:px-10 py-8 sm:py-12" style={{ fontFamily, fontSize: `${fontSize}px` }}>
-            <textarea
+            <textarea readOnly={!canEdit}
               value={title}
               onChange={(e) => handleTitleChange(e.target.value)}
               placeholder={t.pages.untitled}
@@ -481,7 +508,7 @@ export function PageEditorPage() {
               key={`focus-${pageId}`}
               pageId={pageId!}
               content={editorContent}
-              editable={true}
+              editable={canEdit} onAccessChange={handleAccessChange}
               projectId={page?.projectId ?? undefined}
               onChange={(c) => scheduleAutosave({ content: c })}
               onRequestEntityCreate={(type) => setEntityModal(type)}
@@ -503,9 +530,9 @@ export function PageEditorPage() {
 
     <div className="flex h-full">
       {/* Main editor area */}
-      <div className="flex flex-col flex-1 min-w-0">
+      <div className="flex flex-col flex-1 min-w-0" data-studio-editor={!!embeddedId}>
         <Header
-          title={
+          title={!embeddedId&&
             <div className="flex items-center gap-1.5 min-w-0 text-sm">
               <button
                 onClick={() => navigate(`/projects/${page.projectId}`)}
@@ -522,9 +549,9 @@ export function PageEditorPage() {
           actions={
             <div className="flex items-center gap-2">
               <span className="text-xs text-slate-600 min-w-[100px] text-right">
-                {saveStatus === 'saving' && t.pages.saving}
-                {saveStatus === 'saved' && t.pages.saved}
-                {saveStatus === 'unsaved' && t.pages.unsaved}
+                {canEdit && saveStatus === 'saving' && t.pages.saving}
+                {!canEdit ? t.pages.viewOnly : saveStatus === 'saved' && t.pages.saved}
+                {canEdit && saveStatus === 'unsaved' && t.pages.unsaved}
               </span>
 
               {/* Export dropdown */}
@@ -550,6 +577,7 @@ export function PageEditorPage() {
                   }} loading={exportStatus === 'pdf'} />
                   <ExportBtn icon={<Download size={12} />} label={t.pages.exportMd} onClick={() => exportApi.exportPage(pageId!, 'md')} />
                   <ExportBtn icon={<Download size={12} />} label={t.pages.exportJson} onClick={() => exportApi.exportPage(pageId!, 'json')} />
+                  {canEdit && <>
                   <div style={{ borderTop: '1px solid var(--border-subtle)', margin: '4px 0' }} />
                   <p className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-muted)' }}>{t.pages.saveToSources}</p>
                   <ExportBtn icon={<Paperclip size={12} />} label={t.pages.saveAsDocx} savedLabel={t.pages.savedToSources} onClick={async () => {
@@ -568,6 +596,7 @@ export function PageEditorPage() {
                       setTimeout(() => setExportStatus(null), 2500)
                     } catch { setExportStatus(null) }
                   }} loading={exportStatus === 'save-pdf'} done={exportStatus === 'saved'} />
+                  </>}
                 </div>
                 </>}
               </div>
@@ -577,7 +606,7 @@ export function PageEditorPage() {
                   id: pageId!,
                   type: 'page',
                   title: title || t.pages.untitled,
-                  url: `/pages/${pageId}`,
+                  url: embeddedId ? `/projects/${page.projectId}?item=p-${pageId}` : `/pages/${pageId}`,
                   icon: 'lucide:FileText',
                 })}
                 className={cn('btn-ghost p-1.5', isFav(pageId!) && 'text-yellow-400')}
@@ -588,6 +617,7 @@ export function PageEditorPage() {
 
               <CopyLinkButton />
 
+              {canEdit && <>
               {/* Share button */}
               <div className="relative">
                 <button
@@ -639,6 +669,7 @@ export function PageEditorPage() {
                 <Link2 size={13} />
               </button>
 
+              </>}
               <button
                 onClick={() => setShowHistory((v) => !v)}
                 className={cn('btn-ghost text-xs', showHistory && 'text-primary-400')}
@@ -680,13 +711,13 @@ export function PageEditorPage() {
                 <Maximize2 size={13} />
               </button>
 
-              <button
+              {canEdit && <button
                 onClick={() => { if (confirm(t.pages.deleteConfirm)) deletePage.mutate() }}
                 className="btn-danger"
-                disabled={deletePage.isPending}
+                title={t.pages.delete} disabled={deletePage.isPending}
               >
                 <Trash2 size={14} />
-              </button>
+              </button>}
             </div>
           }
         />
@@ -697,7 +728,7 @@ export function PageEditorPage() {
       </div>
 
       {/* Entity create modal */}
-      {entityModal && currentWorkspaceId && page?.projectId && (
+      {canEdit && entityModal && currentWorkspaceId && page?.projectId && (
         <EntityCreateModal
           type={entityModal}
           projectId={page.projectId}
@@ -712,7 +743,7 @@ export function PageEditorPage() {
       )}
 
       {/* Source picker modal */}
-      {showSourcePicker && page?.projectId && currentWorkspaceId && (
+      {canEdit && showSourcePicker && page?.projectId && currentWorkspaceId && (
         <SourcePickerModal
           projectId={page.projectId}
           workspaceId={currentWorkspaceId}
@@ -731,7 +762,7 @@ export function PageEditorPage() {
       )}
 
       {/* Link modal */}
-      {showLinkModal && currentWorkspaceId && (
+      {canEdit && showLinkModal && currentWorkspaceId && (
         <LinkModal
           pageId={pageId!}
           workspaceId={currentWorkspaceId}
@@ -742,7 +773,7 @@ export function PageEditorPage() {
 
       {/* Version history sidebar */}
       {showHistory && (
-        <VersionHistoryPanel
+        <VersionHistoryPanel canEdit={canEdit}
           pageId={pageId!}
           onClose={() => setShowHistory(false)}
           onRestore={() => {
@@ -960,12 +991,14 @@ function LinkModal({
 // ─── Version History Panel ────────────────────────────────────────────────────
 
 function VersionHistoryPanel({
+  canEdit,
   pageId,
   onClose,
   onRestore,
 }: {
   pageId: string
   onClose: () => void
+  canEdit: boolean
   onRestore: () => void
 }) {
   const qc = useQueryClient()
@@ -1027,7 +1060,7 @@ function VersionHistoryPanel({
                     v{v.version} · {formatDistanceToNow(new Date(v.createdAt), { locale: getDateLocale(language), addSuffix: true })}
                   </p>
                 </div>
-                <button
+                {canEdit && <button
                   onClick={() => handleRestore(v)}
                   disabled={restoring === v.id}
                   title={t.pages.restoreVersion}
@@ -1037,7 +1070,7 @@ function VersionHistoryPanel({
                     ? <Loader2 size={12} className="animate-spin" />
                     : <RotateCcw size={12} />
                   }
-                </button>
+                </button>}
               </div>
             </div>
           ))

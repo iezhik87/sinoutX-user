@@ -1,13 +1,16 @@
+import {Modal} from '@/components/common/Modal'
+import { ProjectStudio } from './ProjectStudio'
+import { ProjectBrief } from './ProjectBrief'
 import { useRef, useState, useEffect } from 'react'
 import { stripLeadingEmoji } from '@/lib/displayText'
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
-  Plus, FileText, CheckSquare, Calendar, Loader2,
+  Plus, FileText, CheckSquare, Calendar, Loader2, StickyNote, Paperclip,
   Trash2, Download, Folder, X, Pencil, Check, Archive, ArchiveRestore, Search, Activity, Boxes,
 } from 'lucide-react'
 import { AddCollectionModal } from '@/components/modules/SchemaEditor'
-import { projectApi, pageApi, exportApi, collectionApi } from '@/api/client'
+import { type Project, projectApi, pageApi, exportApi, collectionApi } from '@/api/client'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { Header } from '@/components/layout/Header'
 import { formatDate } from '@/lib/utils'
@@ -16,7 +19,7 @@ import { ProjectHealthModal } from '@/components/ai/ProjectHealthModal'
 import { systemProjectName } from '@/lib/projectName'
 import { useLanguageStore } from '@/stores/languageStore'
 
-export function ProjectPage() {
+export function ProjectPage({ onAsk, aiBusy }: { onAsk: (text: string, project: Project, resume?:boolean) => void; aiBusy: boolean }) {
   const { language } = useLanguageStore()
   const { projectId } = useParams<{ projectId: string }>()
   const navigate = useNavigate()
@@ -26,6 +29,9 @@ export function ProjectPage() {
   const [editingName, setEditingName] = useState(false)
   const [nameValue, setNameValue] = useState('')
   const [pageSearch, setPageSearch] = useState('')
+  const [deleting,setDeleting]=useState(false)
+  const [keepFiles,setKeepFiles]=useState(true)
+  const local=(ru:string,en:string,be:string)=>language==='en'?en:language==='be'?be:ru
   const [healthOpen, setHealthOpen] = useState(false)
   const [moduleAddOpen, setModuleAddOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
@@ -81,7 +87,7 @@ export function ProjectPage() {
   })
 
   const deleteProject = useMutation({
-    mutationFn: () => projectApi.delete(projectId!),
+    mutationFn: () => projectApi.delete(projectId!,keepFiles),
     onSuccess: () => {
       // Project delete cascades on the backend — refresh everything that
       // could still show its pages/tasks/stats.
@@ -104,7 +110,8 @@ export function ProjectPage() {
     mutationFn: () => pageApi.create({ projectId: projectId!, title: t.pages.untitled }),
     onSuccess: (page) => {
       qc.invalidateQueries({ queryKey: ['pages', 'tree', projectId] })
-      navigate(`/pages/${page.id}`)
+      qc.invalidateQueries({queryKey:['project',projectId]})
+      navigate(pageUrl(page.id))
     },
   })
 
@@ -142,8 +149,9 @@ export function ProjectPage() {
   }
 
   function handleDelete() {
-    if (!confirm(t.project.deleteConfirm)) return
-    deleteProject.mutate()
+    deleteProject.reset()
+    setKeepFiles(true)
+    setDeleting(true)
   }
 
   if (isLoading) {
@@ -180,6 +188,10 @@ export function ProjectPage() {
   const views = [
     { icon: CheckSquare, label: t.projectViews.tasks, path: 'tasks', count: project._count?.tasks },
     { icon: Calendar, label: t.projectViews.calendar, path: 'calendar', count: project._count?.calendarEvents },
+    ...(project.isSystem ? [
+      { icon: StickyNote, label: t.projectViews.notes, path: 'notes', count: undefined },
+      { icon: Paperclip, label: t.sidebar.files, path: 'sources', count: undefined },
+    ] : []),
   ]
 
   const titleElement = project.isSystem ? (
@@ -197,7 +209,7 @@ export function ProjectPage() {
         }}
         onBlur={commitName}
         autoFocus
-        className="bg-surface-800 border border-primary-500 rounded px-2 py-0.5 text-base font-semibold text-slate-100 focus:outline-none w-64"
+        className="bg-surface-800 border border-primary-500 rounded px-2 py-0.5 text-base font-semibold text-slate-100 focus:outline-none min-w-0 w-full max-w-64"
       />
       <button onClick={commitName} className="p-1 text-primary-400 hover:text-primary-300">
         <Check size={14} />
@@ -209,33 +221,120 @@ export function ProjectPage() {
   ) : (
     <button
       onClick={startEditName}
-      className="group flex items-center gap-1.5 text-base font-semibold text-slate-100 hover:text-white"
+      className="group flex max-w-full items-center gap-1.5 text-base font-semibold text-slate-100 hover:text-white"
       title={t.common.rename}
     >
-      <span>{project.name}</span>
+      <span className="truncate">{project.name}</span>
       <Pencil size={11} className="text-slate-600 group-hover:text-slate-400 transition-colors" />
     </button>
   )
 
-  return (
-    <div className="flex flex-col h-full">
-      <Header
-        title={titleElement}
-        actions={
-          <div className="flex items-center gap-2">
+  const studio=!project.isSystem && !project.isModule
+  const pageUrl=(pageId:string)=>studio?`/projects/${projectId}?item=p-${pageId}`:`/pages/${pageId}`
+  const pageList=(
+    <section>
+      <div className="flex items-center justify-between mb-3">
+        <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+          {t.project.pagesSection}
+        </h2>
+        <div className="flex items-center gap-2">
+          <div className="relative">
+            <Search size={11} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-600 pointer-events-none" />
+            <input
+              type="text"
+              value={pageSearch}
+              onChange={(e) => setPageSearch(e.target.value)}
+              placeholder={t.common.search}
+              className="bg-surface-950 border border-slate-700 rounded-md pl-6 pr-2 py-1 text-xs text-slate-300 placeholder-slate-600 focus:outline-none focus:ring-1 focus:ring-primary-500 w-36"
+            />
+          </div>
+          <button onClick={() => createPage.mutate()} disabled={createPage.isPending} className="btn-ghost text-xs">
+            {createPage.isPending ? <Loader2 size={12} className="animate-spin" /> : <Plus size={13} />}
+            {t.project.newPage}
+          </button>
+        </div>
+      </div>
+
+      {(project.pages?.length ?? 0) === 0 ? (
+        <div className="text-center py-10 border border-dashed border-slate-800 rounded-xl">
+          <FileText size={32} className="mx-auto text-slate-700 mb-2" />
+          <p className="text-slate-500 text-sm">{t.project.noPages}</p>
+          <button
+            onClick={() => createPage.mutate()}
+            className="btn-primary mt-3 mx-auto"
+          >
+            <Plus size={14} /> {t.project.createFirstPage}
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-1">
+          {(() => {
+            const pages = project.pages ?? []
+            const q = pageSearch.toLowerCase()
+            const roots = pages.filter((p) => !p.parentPageId && (!q || p.title.toLowerCase().includes(q)))
+            const childrenOf = (parentId: string) => pages.filter((p) => p.parentPageId === parentId)
+            return roots.map((page) => (
+              <div key={page.id}>
+                <Link
+                  to={pageUrl(page.id)}
+                  className="flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-slate-800 transition-colors group"
+                >
+                  {page.type === 'FOLDER'
+                    ? <Folder size={16} className="text-amber-400 flex-shrink-0" />
+                    : <FileText size={16} className="text-slate-400 flex-shrink-0" />
+                  }
+                  <span className="flex-1 text-sm text-slate-300 group-hover:text-white truncate">{stripLeadingEmoji(page.title)}</span>
+                  {page.type === 'FOLDER' && childrenOf(page.id).length > 0 && (
+                    <span className="text-[10px] text-slate-600 group-hover:text-slate-500">{childrenOf(page.id).length}</span>
+                  )}
+                  <span className="text-xs text-slate-600 group-hover:text-slate-400">{formatDate(page.updatedAt ?? '')}</span>
+                  <button
+                    onClick={(e) => handleDeletePage(e, page.id)}
+                    className="opacity-0 group-hover:opacity-100 p-1 -my-1 rounded text-slate-500 hover:text-red-400 hover:bg-red-950/30 transition-all"
+                    title={t.pages.delete}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </Link>
+                {page.type === 'FOLDER' && childrenOf(page.id).map((child) => (
+                  <Link
+                    key={child.id}
+                    to={pageUrl(child.id)}
+                    className="flex items-center gap-3 pl-8 pr-3 py-1.5 rounded-lg hover:bg-slate-800 transition-colors group"
+                  >
+                    <FileText size={14} className="text-slate-500 flex-shrink-0" />
+                    <span className="flex-1 text-sm text-slate-400 group-hover:text-white truncate">{stripLeadingEmoji(child.title)}</span>
+                    <button
+                      onClick={(e) => handleDeletePage(e, child.id)}
+                      className="opacity-0 group-hover:opacity-100 p-1 -my-1 rounded text-slate-500 hover:text-red-400 hover:bg-red-950/30 transition-all"
+                      title={t.pages.delete}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </Link>
+                ))}
+              </div>
+            ))
+          })()}
+        </div>
+      )}
+    </section>
+  )
+  const actions=(
+    <div className={(editingName && !studio ? "hidden lg:flex" : "flex") + " items-center gap-0 lg:gap-2 max-lg:[&_.btn-ghost]:!px-2"}>
             {/* AI Health */}
-            <button
+            {!project.isSystem && <button
               onClick={() => setHealthOpen(true)}
               className="btn-ghost text-xs text-primary-400 hover:text-primary-300"
               title="AI Project Health"
             >
-              <Activity size={13} /> AI
-            </button>
+              <Activity size={15} /><span className="hidden lg:inline">{studio?(language==='en'?'Project analysis':language==='be'?'Аналіз праекта':'Анализ проекта'):'AI'}</span>
+            </button>}
 
             {/* Export dropdown */}
             <div className="relative" ref={exportRef}>
               <button className="btn-ghost text-xs" title={t.project.exportProject} onClick={() => setExportOpen((v) => !v)}>
-                <Download size={13} /> {t.common.download}
+                <Download size={15} /><span className="hidden lg:inline">{t.common.download}</span>
               </button>
               {exportOpen && (
                 <div className="absolute right-0 top-full mt-1 z-20 bg-surface-900 border border-slate-700 rounded-lg shadow-xl py-1 min-w-[180px]">
@@ -274,6 +373,7 @@ export function ProjectPage() {
               )}
             </div>
 
+            {!project.isSystem && <>
             {/* Archive / Restore */}
             {project.status === 'ARCHIVED' ? (
               <button
@@ -283,7 +383,7 @@ export function ProjectPage() {
                 title={t.project.restore}
               >
                 {archiveProject.isPending ? <Loader2 size={13} className="animate-spin" /> : <ArchiveRestore size={13} />}
-                {t.project.restore}
+                <span className="hidden lg:inline">{t.project.restore}</span>
               </button>
             ) : (
               <button
@@ -293,7 +393,7 @@ export function ProjectPage() {
                 title={t.project.archive}
               >
                 {archiveProject.isPending ? <Loader2 size={13} className="animate-spin" /> : <Archive size={13} />}
-                {t.project.archive}
+                <span className="hidden lg:inline">{t.project.archive}</span>
               </button>
             )}
 
@@ -308,12 +408,19 @@ export function ProjectPage() {
                 ? <Loader2 size={13} className="animate-spin" />
                 : <Trash2 size={13} />
               }
-              {t.project.delete}
+              <span className="hidden lg:inline">{t.project.delete}</span>
             </button>
+            </>}
           </div>
-        }
-      />
-
+  )
+  return (
+    <div className="flex flex-col h-full">
+      {!studio&&<Header title={titleElement} actions={actions}/>}
+      {studio ? (
+        <ProjectStudio pageList={pageList} key={project.id} project={project} aiBusy={aiBusy}
+          actions={<>{editingName?titleElement:<button className="btn-ghost text-xs" onClick={startEditName}><Pencil size={14}/>{t.common.rename}</button>}{actions}</>}
+          onAsk={project.workspaceId === currentWorkspaceId ? (text,resume=false) => onAsk(text, project, resume) : undefined}/>
+      ) : <>
       {/* Tabs */}
       <div className="flex gap-1 px-6 border-b border-slate-800">
         <button
@@ -323,16 +430,23 @@ export function ProjectPage() {
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-6">
+      <div className="flex-1 overflow-y-auto p-3 sm:p-6">
         {true && (
           <div className="max-w-3xl mx-auto space-y-6">
             {/* Project description (name already shown in header) */}
-            {project.description && (
+            {project.isSystem && <p className="text-sm" style={{color:'var(--text-secondary)'}}>
+              {language==='en'?'Tasks, events and notes the assistant saves when you don’t specify a project. Files uploaded without a project are in Files → No project.':
+                language==='be'?'Тут асістэнт захоўвае задачы, падзеі і нататкі, калі праект не пазначаны. Файлы без праекта шукайце ў «Файлы → Без праекта».':
+                'Сюда ассистент сохраняет задачи, события и заметки, если вы не указали проект. Файлы, загруженные без проекта, находятся в разделе «Файлы → Без проекта».'}
+            </p>}
+            {!project.isSystem && project.description && (
               <p className="text-slate-400 text-sm">{project.description}</p>
             )}
 
+            {!project.isSystem && !project.isModule && <ProjectBrief key={project.id} project={project} aiBusy={aiBusy}
+              onAsk={project.workspaceId === currentWorkspaceId ? text => onAsk(text, project) : undefined}/>}
             {/* Views grid */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-2 gap-3">
               {views.map(({ icon: Icon, label, path, count }) => (
                 <Link
                   key={path}
@@ -351,99 +465,24 @@ export function ProjectPage() {
               ))}
             </div>
 
-            {/* Pages list */}
-            <section>
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
-                  {t.project.pagesSection}
-                </h2>
-                <div className="flex items-center gap-2">
-                  <div className="relative">
-                    <Search size={11} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-600 pointer-events-none" />
-                    <input
-                      type="text"
-                      value={pageSearch}
-                      onChange={(e) => setPageSearch(e.target.value)}
-                      placeholder={t.common.search}
-                      className="bg-surface-950 border border-slate-700 rounded-md pl-6 pr-2 py-1 text-xs text-slate-300 placeholder-slate-600 focus:outline-none focus:ring-1 focus:ring-primary-500 w-36"
-                    />
-                  </div>
-                  <button onClick={() => createPage.mutate()} disabled={createPage.isPending} className="btn-ghost text-xs">
-                    {createPage.isPending ? <Loader2 size={12} className="animate-spin" /> : <Plus size={13} />}
-                    {t.project.newPage}
-                  </button>
-                </div>
-              </div>
-
-              {(project.pages?.length ?? 0) === 0 ? (
-                <div className="text-center py-10 border border-dashed border-slate-800 rounded-xl">
-                  <FileText size={32} className="mx-auto text-slate-700 mb-2" />
-                  <p className="text-slate-500 text-sm">{t.project.noPages}</p>
-                  <button
-                    onClick={() => createPage.mutate()}
-                    className="btn-primary mt-3 mx-auto"
-                  >
-                    <Plus size={14} /> {t.project.createFirstPage}
-                  </button>
-                </div>
-              ) : (
-                <div className="space-y-1">
-                  {(() => {
-                    const pages = project.pages ?? []
-                    const q = pageSearch.toLowerCase()
-                    const roots = pages.filter((p) => !p.parentPageId && (!q || p.title.toLowerCase().includes(q)))
-                    const childrenOf = (parentId: string) => pages.filter((p) => p.parentPageId === parentId)
-                    return roots.map((page) => (
-                      <div key={page.id}>
-                        <Link
-                          to={`/pages/${page.id}`}
-                          className="flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-slate-800 transition-colors group"
-                        >
-                          {page.type === 'FOLDER'
-                            ? <Folder size={16} className="text-amber-400 flex-shrink-0" />
-                            : <FileText size={16} className="text-slate-400 flex-shrink-0" />
-                          }
-                          <span className="flex-1 text-sm text-slate-300 group-hover:text-white truncate">{stripLeadingEmoji(page.title)}</span>
-                          {page.type === 'FOLDER' && childrenOf(page.id).length > 0 && (
-                            <span className="text-[10px] text-slate-600 group-hover:text-slate-500">{childrenOf(page.id).length}</span>
-                          )}
-                          <span className="text-xs text-slate-600 group-hover:text-slate-400">{formatDate(page.updatedAt ?? '')}</span>
-                          <button
-                            onClick={(e) => handleDeletePage(e, page.id)}
-                            className="opacity-0 group-hover:opacity-100 p-1 -my-1 rounded text-slate-500 hover:text-red-400 hover:bg-red-950/30 transition-all"
-                            title={t.pages.delete}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </Link>
-                        {page.type === 'FOLDER' && childrenOf(page.id).map((child) => (
-                          <Link
-                            key={child.id}
-                            to={`/pages/${child.id}`}
-                            className="flex items-center gap-3 pl-8 pr-3 py-1.5 rounded-lg hover:bg-slate-800 transition-colors group"
-                          >
-                            <FileText size={14} className="text-slate-500 flex-shrink-0" />
-                            <span className="flex-1 text-sm text-slate-400 group-hover:text-white truncate">{stripLeadingEmoji(child.title)}</span>
-                            <button
-                              onClick={(e) => handleDeletePage(e, child.id)}
-                              className="opacity-0 group-hover:opacity-100 p-1 -my-1 rounded text-slate-500 hover:text-red-400 hover:bg-red-950/30 transition-all"
-                              title={t.pages.delete}
-                            >
-                              <Trash2 size={13} />
-                            </button>
-                          </Link>
-                        ))}
-                      </div>
-                    ))
-                  })()}
-                </div>
-              )}
-            </section>
+            {pageList}
           </div>
         )}
 
       </div>
 
+      </>}
+      {deleting&&<Modal open title={t.project.delete+' · '+project.name} onClose={()=>{if(!deleteProject.isPending)setDeleting(false)}} className="max-w-md">
+        <p>{local('Проект можно восстановить в разделе «Файлы → Корзина» в течение 30 дней. Затем он будет удалён окончательно. Публичные ссылки на страницы отключатся.','Restore from Files → Trash within 30 days before permanent deletion. Public page links will be disabled.','Аднавіце праект у «Файлы → Кошык» цягам 30 дзён да канчатковага выдалення. Публічныя спасылкі выключацца.')}</p>
+        <label className="flex gap-2 my-4"><input type="checkbox" checked={keepFiles} disabled={deleteProject.isPending} onChange={e=>setKeepFiles(e.target.checked)}/>
+          {local('Сохранить загруженные файлы в разделе «Без проекта»','Keep uploads under Unassigned','Захаваць загружаныя файлы ў раздзеле «Без праекта»')}</label>
+        <p className="text-sm">{keepFiles?local('Файлы останутся там и после восстановления проекта.','Files stay unassigned after recovery.','Файлы застануцца там і пасля аднаўлення.'):local('Файлы и их версии попадут в корзину вместе с проектом.','Files and versions go to trash with the project.','Файлы і версіі трапяць у кошык разам з праектам.')}</p>
+        {deleteProject.isError&&<p role="alert">{t.common.error}</p>}
+        <div className="flex justify-end gap-3 mt-4">
+          <button className="btn-ghost" disabled={deleteProject.isPending} onClick={()=>setDeleting(false)}>{t.common.cancel}</button>
+          <button className="btn-ghost text-red-500" disabled={deleteProject.isPending} onClick={()=>deleteProject.mutate()}>{t.project.delete}</button>
+        </div>
+      </Modal>}
       {healthOpen && (
         <ProjectHealthModal
           projectId={projectId!}

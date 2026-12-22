@@ -1,9 +1,11 @@
+import {ProjectFolders} from './ProjectFolders'
+import {useProjectLayout} from '@/lib/projectLayout'
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useNavigate, useLocation, Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import {
-  LayoutDashboard, FolderKanban, Calendar, BookOpen,
-  Settings, CreditCard, ChevronDown, ChevronRight, Plus, Hash, Loader2, Search, Network, StickyNote, X, FileText, LogOut, User, Paperclip, Archive, BrainCircuit, ShieldCheck, Layers, Inbox, Boxes, Table2, Share2, Users2,
+  Menu, Sparkles, LayoutDashboard, FolderKanban, Calendar, Mail, BookOpen,
+  Settings, CreditCard, ChevronDown, ChevronRight, Plus, Hash, Loader2, Search, StickyNote, X, FileText, LogOut, User, Paperclip, Archive, ShieldCheck, Layers, Inbox, Boxes, Table2, Share2, Users2,
 } from 'lucide-react'
 import { workspaceApi, projectApi, collectionApi, moduleApi, planApi, walletApi, type Workspace, type Project } from '@/api/client'
 import { useLanguageStore } from '@/stores/languageStore'
@@ -135,6 +137,9 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
     staleTime: 30_000,
   })
   const projects = Array.isArray(projectsData) ? projectsData : []
+  const spaceTitle=language==='en'?'Space':language==='be'?'Прастора':'Пространство'
+  const assistantLabel=language==='en'?'Assistant':language==='be'?'Асістэнт':'Ассистент'
+  const extensions = projects.filter(p => p.status !== 'ARCHIVED' && p.isModule && p.moduleId !== 'memory')
 
   // Clear stale currentProjectId if project no longer exists in the list
   useEffect(() => {
@@ -167,6 +172,20 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
     },
   })
 
+  const activeProjectId=pathname.startsWith('/projects/') ? pathname.split('/')[2] : undefined
+  const routeId=pathname.match(/^\/projects\/([^/]+)\/?$/)?.[1]
+  const {data:routeProject}=useQuery({queryKey:['project',routeId],queryFn:()=>projectApi.getById(routeId!),
+    enabled:!!routeId,retry:false,staleTime:60000})
+  const compact=!!routeProject && !routeProject.isSystem && !routeProject.isModule && !isMobile
+  const [more,setMore]=useState(false)
+  useEffect(()=>setMore(false),[pathname,compact])
+  useEffect(()=>{
+    if(!more)return
+    const escape=(e:KeyboardEvent)=>{if(e.key==='Escape')setMore(false)}
+    document.addEventListener('keydown',escape)
+    return ()=>document.removeEventListener('keydown',escape)
+  },[more])
+
   const toggleProject = (id: string) => {
     setExpandedProjects((prev) => {
       const next = new Set(prev)
@@ -177,6 +196,16 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
 
   return (
     <>
+      {compact&&<nav className="sx-project-rail" aria-label={t.sidebar.dashboard}>
+        <button title={t.sidebar.projects} aria-label={t.sidebar.projects} aria-expanded={more} onClick={()=>setMore(!more)}><Menu/></button>
+        <button title={t.sidebar.search} aria-label={t.sidebar.search} onClick={onOpenSearch}><Search/></button>
+        {([
+          ['/',t.sidebar.dashboard,LayoutDashboard],['/assistant',assistantLabel,Sparkles],['/canvas',spaceTitle,Layers],
+          ['/calendar',t.projectViews.calendar,Calendar],['/mail',t.mail.title,Mail],['/files',t.sidebar.files,Paperclip],
+        ] as const).map(([url,label,Icon])=><Link key={url} to={url} title={label} aria-label={label}><Icon/></Link>)}
+        <button className="mt-auto" aria-label={currentUser?.name||t.sidebar.projects} title={currentUser?.name||t.sidebar.projects} onClick={()=>setMore(true)}><User/></button>
+      </nav>}
+      {compact&&more&&<div className="fixed inset-0 z-30 bg-black/40" onClick={()=>setMore(false)}/>}
       {/* Mobile overlay backdrop */}
       {isMobile && (
         <div
@@ -184,17 +213,20 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
           onClick={() => setSidebarOpen(false)}
         />
       )}
-      <aside
+      {(!compact||more)&&<aside
+        onClick={e=>{if(compact&&(e.target as Element).closest('a'))setMore(false)}}
         className={cn(
-          'flex flex-col h-screen overflow-hidden relative flex-shrink-0',
+          'sx-navigation flex flex-col h-screen overflow-hidden relative flex-shrink-0',
           isMobile && 'fixed left-0 top-0 z-40',
         )}
         style={{
+          ...(compact ? {position:'fixed',left:0,top:0,zIndex:40} : {}),
           width: isMobile ? 'min(85vw, 320px)' : width,
           background: 'var(--bg-sidebar)',
           borderRight: '1px solid var(--border-subtle)',
         }}
       >
+        {compact&&<button className="btn-ghost justify-end" aria-label={t.common.close} onClick={()=>setMore(false)}><X size={16}/></button>}
         {/* Resize handle (desktop only) */}
         {!isMobile && (
           <div
@@ -239,18 +271,23 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
             <span>{t.sidebar.dashboard}</span>
           </Link>
 
+          <Link to="/assistant" className={cn('sidebar-item', pathname === '/assistant' && 'active')}>
+            <Sparkles size={15} />
+            <span>{assistantLabel}</span>
+          </Link>
           <Link to="/canvas" className={cn('sidebar-item', pathname.startsWith('/canvas') && 'active')}>
             <Layers size={15} />
-            <span>{t.canvas.title}</span>
+            <span>{spaceTitle}</span>
           </Link>
 
-          <Link to="/memory" className={cn('sidebar-item', pathname === '/memory' && 'active')}>
-            <BrainCircuit size={15} />
-            <span>{language === 'en' ? 'Agent memory' : language === 'be' ? 'Памяць агента' : 'Память агента'}</span>
-          </Link>
           <Link to="/calendar" className={cn('sidebar-item', pathname === '/calendar' && 'active')}>
             <Calendar size={15} />
             <span>{t.projectViews.calendar}</span>
+          </Link>
+
+          <Link to="/mail" className={cn('sidebar-item', pathname === '/mail' && 'active')}>
+            <Mail size={15} />
+            <span>{t.mail.title}</span>
           </Link>
 
           <Link to="/files" className={cn('sidebar-item', pathname === '/files' && 'active')}>
@@ -258,17 +295,12 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
             <span>{t.sidebar.files}</span>
           </Link>
 
-          {/* Personal Growth now appears in the Modules list below (feature module). */}
-
-          <Link to="/templates" className={cn('sidebar-item', pathname === '/templates' && 'active')}>
-            <FileText size={15} />
-            <span>{t.sidebar.templates}</span>
-          </Link>
-
-          <Link to="/modules" className={cn('sidebar-item', pathname === '/modules' && 'active')}>
-            <Boxes size={15} />
-            <span>{t.sidebar.modules}</span>
-          </Link>
+          {currentWorkspaceId && projects.filter(p => p.isSystem && p.status === 'ACTIVE').map(p => (
+            <Link key={p.id} to={'/projects/' + p.id} onClick={() => setCurrentProject(p.id)}
+              className={cn('sidebar-item', p.id === activeProjectId && 'active')}>
+              <Inbox size={15}/><span>{projectDisplayName(p,language)}</span>
+            </Link>
+          ))}
 
           {/* Favorites */}
           <FavoritesSection />
@@ -291,12 +323,11 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
               </div>
 
               {!projCollapsed && <>
-              {/* System project (assistant) pinned on top, separated by a line */}
-              {projects.filter((p) => p.status !== 'ARCHIVED' && p.isSystem).map((p) => (
+              <ProjectFolders projects={projects.filter(p=>p.status==='ACTIVE'&&!p.isSystem&&!p.isModule)} render={p=>(
                 <ProjectItem
                   key={p.id}
                   project={p}
-                  isActive={p.id === currentProjectId}
+                  isActive={p.id === activeProjectId}
                   isExpanded={expandedProjects.has(p.id)}
                   onToggle={() => toggleProject(p.id)}
                   onSelect={() => {
@@ -304,48 +335,27 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
                     navigate(`/projects/${p.id}`)
                   }}
                 />
-              ))}
-              {projects.some((p) => p.status !== 'ARCHIVED' && p.isSystem) &&
-                projects.some((p) => p.status !== 'ARCHIVED' && !p.isSystem) && (
-                <div className="border-t border-slate-800 my-1.5 mx-2" />
-              )}
-
-              {projects.filter((p) => p.status !== 'ARCHIVED' && !p.isSystem && !p.isModule).map((p) => (
-                <ProjectItem
-                  key={p.id}
-                  project={p}
-                  isActive={p.id === currentProjectId}
-                  isExpanded={expandedProjects.has(p.id)}
-                  onToggle={() => toggleProject(p.id)}
-                  onSelect={() => {
-                    setCurrentProject(p.id)
-                    navigate(`/projects/${p.id}`)
-                  }}
-                />
-              ))}
+              )}/>
 
               {projects.filter((p) => p.status !== 'ARCHIVED' && !p.isSystem && !p.isModule).length === 0 && (
                 <p className="px-3 py-2 text-xs text-slate-600">{t.sidebar.noProjects}</p>
               )}
               </>}
 
-              {/* Modules — separated from projects, with a + to the store */}
+              {extensions.length > 0 && <>
               <div className="border-t border-slate-800 my-2 mx-2" />
               <div className="flex items-center justify-between px-2 mb-1">
                 <button onClick={toggleModCollapsed} className="flex items-center gap-1 text-xs font-semibold text-slate-500 uppercase tracking-wider hover:text-slate-300">
                   {modCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                  {t.sidebar.modules}
-                </button>
-                <button onClick={() => navigate('/modules')} className="btn-ghost p-0.5" title={t.modules.title}>
-                  <Plus size={13} />
+                  {language === 'en' ? 'Extensions' : language === 'be' ? 'Пашырэнні' : 'Расширения'}
                 </button>
               </div>
               {!modCollapsed && <>
-              {projects.filter((p) => p.status !== 'ARCHIVED' && p.isModule && p.moduleId !== 'memory').map((p) => (
+              {extensions.map((p) => (
                 <ProjectItem
                   key={p.id}
                   project={p}
-                  isActive={p.id === currentProjectId}
+                  isActive={p.id === activeProjectId}
                   isExpanded={expandedProjects.has(p.id)}
                   onToggle={() => toggleProject(p.id)}
                   onSelect={() => {
@@ -355,11 +365,7 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
                   }}
                 />
               ))}
-              {projects.filter((p) => p.status !== 'ARCHIVED' && p.isModule && p.moduleId !== 'memory').length === 0 && (
-                <button onClick={() => navigate('/modules')} className="px-3 py-2 text-xs text-slate-600 hover:text-slate-400 text-left w-full">
-                  {t.sidebar.noModules}
-                </button>
-              )}
+              </>}
               </>}
 
               {/* Shared with me — projects from other users (single-workspace model) */}
@@ -374,7 +380,7 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
                       key={p.id}
                       project={p}
                       sharedBy={p.sharedBy}
-                      isActive={p.id === currentProjectId}
+                      isActive={p.id === activeProjectId}
                       isExpanded={expandedProjects.has(p.id)}
                       onToggle={() => toggleProject(p.id)}
                       onSelect={() => { setCurrentProject(p.id); navigate(`/projects/${p.id}`) }}
@@ -399,7 +405,7 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
                     <ProjectItem
                       key={p.id}
                       project={p}
-                      isActive={p.id === currentProjectId}
+                      isActive={p.id === activeProjectId}
                       isExpanded={expandedProjects.has(p.id)}
                       onToggle={() => toggleProject(p.id)}
                       onSelect={() => {
@@ -414,18 +420,19 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
           )}
         </nav>}
 
-        {/* Bottom nav — Settings moved up into the user badge; only the admin
-            entry remains here, so show the strip only when there is one. */}
-        {isAdmin && (
-          <div className="px-2 py-2 space-y-0.5" style={{ borderTop: '1px solid var(--border-subtle)' }}>
+        <div className="px-2 py-2 space-y-0.5" style={{ borderTop: '1px solid var(--border-subtle)' }}>
+          <Link to="/settings" className={cn('sidebar-item', ['/settings','/memory','/modules'].includes(pathname) && 'active')}>
+            <Settings size={15} />
+            <span>{t.settings.title}</span>
+          </Link>
+          {isAdmin && (
             <Link to="/admin" className={cn('sidebar-item', pathname === '/admin' && 'active')}>
               <ShieldCheck size={15} />
               <span>{t.sidebar.admin}</span>
             </Link>
-          </div>
-        )}
-
-      </aside>
+          )}
+        </div>
+      </aside>}
 
       {/* Create workspace modal */}
       <Modal open={showCreateWorkspace} onClose={() => setShowCreateWorkspace(false)} title={t.sidebar.newWorkspace}>
@@ -479,6 +486,7 @@ export function Sidebar({ onOpenSearch }: { onOpenSearch?: () => void }) {
 }
 
 function UserBadge() {
+  const solo = useIsSolo()
   const { user, logout } = useAuthStore()
   const navigate = useNavigate()
   const t = useT()
@@ -536,25 +544,15 @@ function UserBadge() {
               <p className="text-xs text-slate-500 truncate">{user.email}</p>
             </div>
           </div>
-          {/* Personal settings — an account matter, so it lives under the account
-              name next to plan and logout, not adrift in the nav. */}
-          <button
-            onClick={() => { setOpen(false); navigate('/settings') }}
-            className="flex items-center gap-2 w-full px-3 py-2.5 text-sm text-slate-300 hover:bg-slate-700/40 transition-colors"
-          >
-            <Settings size={14} />
-            {t.settings.title}
-          </button>
-
           {/* Plan & payment — money is an account matter, so it lives under the
               account name, not in a Settings tab nobody opens. */}
-          <button
+          {!solo && <button
             onClick={() => { setOpen(false); navigate('/billing') }}
             className="flex items-center gap-2 w-full px-3 py-2.5 text-sm text-slate-300 hover:bg-slate-700/40 transition-colors"
           >
             <CreditCard size={14} />
             {t.settings.tabs.plan}
-          </button>
+          </button>}
 
           {/* Logout */}
           <button
@@ -657,6 +655,7 @@ function ProjectItem({
   const { data: catalog = [] } = useQuery({
     queryKey: ['modules-catalog'], queryFn: moduleApi.catalog, enabled: !!project.isModule,
   })
+  const {tone}=useProjectLayout()
   const displayName = projectDisplayName(project, language, catalog)
 
   const PROJECT_VIEWS = [
@@ -664,32 +663,30 @@ function ProjectItem({
     { icon: Paperclip,  label: t.projectViews.sources,  path: 'sources' },
     { icon: Hash,        label: t.projectViews.tasks,    path: 'tasks' },
     { icon: StickyNote,  label: t.projectViews.notes,    path: 'notes' },
-    { icon: Network,     label: t.projectViews.graph,    path: 'graph' },
     { icon: Calendar,    label: t.projectViews.calendar, path: 'calendar' },
-    { icon: BrainCircuit, label: t.projectViews.memory,  path: 'memory' },
   ]
 
   return (
     <div>
       <div className={cn('sidebar-item group', isActive && 'active')}>
-        <button onClick={onToggle} className="flex-shrink-0 text-slate-500">
+        {(project.isModule||project.isSystem)&&<button onClick={onToggle} className="flex-shrink-0 text-slate-500">
           {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        </button>
-        <span className="flex-shrink-0 text-base leading-none">
+        </button>}
+        <span className="flex-shrink-0 text-base leading-none" onClick={onSelect}>
           {project.isModule
             ? <Boxes size={15} className="text-primary-400" />
             : project.isSystem
               ? <Inbox size={15} className="text-primary-400" />
-              : <FolderKanban size={15} className="text-slate-400" />}
+              : <FolderKanban size={16} style={{color:tone(project)}} />}
         </span>
-        <span className={cn('flex-1 min-w-0', (project.isSystem || project.isModule) && 'text-primary-300')} onClick={onSelect}>
+        <button title={displayName} className={cn('flex-1 min-w-0 text-left', (project.isSystem || project.isModule) && 'text-primary-300')} onClick={onSelect}>
           <span className="block truncate">{displayName}</span>
           {sharedBy && (
             <span className="block truncate text-[10px] leading-tight text-slate-500" title={sharedBy.email}>
               {sharedBy.name}
             </span>
           )}
-        </span>
+        </button>
         {!project.isSystem && !solo && (
           <button
             onClick={(e) => { e.stopPropagation(); setShareOpen(true) }}
@@ -702,7 +699,7 @@ function ProjectItem({
       </div>
       {shareOpen && <ShareProjectModal projectId={project.id} projectName={displayName} open={shareOpen} onClose={() => setShareOpen(false)} />}
 
-      {isExpanded && (
+      {isExpanded && (project.isSystem||project.isModule) && (
         project.moduleId === 'personal-growth' ? (
           <div className="ml-4 pl-1 space-y-0.5" style={{ borderLeft: '1px solid var(--border-subtle)' }}>
             {[

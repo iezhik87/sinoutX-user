@@ -5,7 +5,7 @@ import { attachmentContentUrl, type Attachment } from '@/api/client'
 import { useT } from '@/i18n'
 
 interface FileViewerProps {
-  file: Attachment
+  file: Pick<Attachment, 'id'|'filename'|'mimeType'|'size'>
   onClose: () => void
 }
 
@@ -54,7 +54,7 @@ function formatBytes(bytes: number) {
 
 // ─── Router ───────────────────────────────────────────────────────────────────
 
-function ViewerContent({ file }: { file: Attachment }) {
+export function ViewerContent({ file }: { file: Pick<Attachment, 'id' | 'filename' | 'mimeType'> }) {
   const mime = file.mimeType
   const src = proxyUrl(file.id)
 

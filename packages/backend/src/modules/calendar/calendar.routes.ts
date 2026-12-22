@@ -10,9 +10,32 @@ import {
 } from './calendar.schema.js'
 import { z } from 'zod'
 import { denyIfNotMember, denyIfNoProjectAccess } from '../../lib/requireAccess.js'
+import { publish } from '../../lib/redis.js'
+import { changeException } from '../../lib/planning-recurring.js'
 import { getAgenda } from './agenda.service.js'
 
 export async function calendarRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
+  fastify.post('/calendar/exception',async(req,reply)=>{
+    const {entityType,entityId,projectId,occurrenceAt,skip}=z.object({
+      entityType:z.enum(['task','event']), entityId:z.string().cuid(), projectId:z.string().cuid(),
+      occurrenceAt:z.string().datetime(),skip:z.boolean(),
+    }).parse(req.body)
+    if(await denyIfNoProjectAccess(prisma,projectId,req.authUser!.id,reply,{write:true}))return
+    const result=await changeException(prisma,entityType,entityId,projectId,new Date(occurrenceAt),skip)
+    if(!result)
+      return reply.code(409).send({error:'Occurrence unavailable or exception limit reached'})
+    if(result.changed){
+      const project=await prisma.project.findUnique({where:{id:projectId},select:{workspaceId:true}})
+      if(project){
+        const {workspaceId}=project
+        void publish(entityType==='task'
+          ?{type:'task.updated',workspaceId,projectId,taskId:entityId}
+          :{type:'event.updated',workspaceId,projectId,eventId:entityId}).catch(()=>{})
+      }
+    }
+    return {ok:true}
+  })
+
   const service = new CalendarService(prisma)
 
   fastify.get('/calendar/agenda', async (req, reply) => {

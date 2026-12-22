@@ -32,8 +32,14 @@ export function NotesPage() {
 
   // Clear URL param after opening note
   useEffect(() => {
-    if (searchParams.get('noteId')) setSearchParams({}, { replace: true })
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+    if (searchParams.get('noteId')) {
+      setActiveNoteId(searchParams.get('noteId'))
+      setFilterPinned(false)
+      const next=new URLSearchParams(searchParams)
+      next.delete('noteId')
+      setSearchParams(next,{replace:true})
+    }
+  }, [searchParams,setSearchParams])
 
   const { data: notes = [], isLoading } = useQuery({
     queryKey: ['notes', currentWorkspaceId, projectId, filterPinned],

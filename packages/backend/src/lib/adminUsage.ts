@@ -38,6 +38,7 @@ export function usagePeriod(query: unknown, now = new Date()) {
 }
 
 export type MonthlyUsage = {
+  managedAnswers: number; zeroCostAnswers: number; unattributedAnswers: number
   month: string; answers: number; calls: number; inputTokens: number; cachedInputTokens: number; outputTokens: number
   costUsd: number; byokCostUsd: number; chargedUsd: number
 }
@@ -49,6 +50,9 @@ export function monthlyUsageSql(period: ReturnType<typeof usagePeriod>) {
   return Prisma.sql`
     SELECT to_char(created_at, 'YYYY-MM') AS month,
       count(*)::double precision AS answers,
+      count(*) FILTER (WHERE managed)::double precision AS "managedAnswers",
+      count(*) FILTER (WHERE managed AND cost_micro_usd = 0)::double precision AS "zeroCostAnswers",
+      count(*) FILTER (WHERE managed AND user_id IS NULL)::double precision AS "unattributedAnswers",
       sum(calls)::double precision AS calls,
       sum(input_tokens)::double precision AS "inputTokens",
       sum(cached_input_tokens)::double precision AS "cachedInputTokens",

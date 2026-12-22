@@ -1,3 +1,4 @@
+import { useT } from '@/i18n'
 import { useState } from 'react'
 import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight'
 import { ReactNodeViewRenderer, NodeViewWrapper, NodeViewContent } from '@tiptap/react'
@@ -6,6 +7,7 @@ import { Copy, Check } from 'lucide-react'
 import type { createLowlight } from 'lowlight'
 
 function CodeBlockView({ node }: NodeViewProps) {
+  const t = useT()
   const [copied, setCopied] = useState(false)
 
   function handleCopy(e: React.MouseEvent) {
@@ -24,7 +26,7 @@ function CodeBlockView({ node }: NodeViewProps) {
         onMouseDown={(e) => { e.preventDefault(); e.stopPropagation() }}
         onClick={handleCopy}
         className="absolute top-2 right-2 z-10 opacity-0 group-hover:opacity-100 transition-opacity p-1.5 rounded-md bg-slate-700 hover:bg-slate-600 text-slate-400 hover:text-slate-200"
-        title="Скопировать"
+        title={t.common.copy}
       >
         {copied ? <Check size={12} className="text-green-400" /> : <Copy size={12} />}
       </button>

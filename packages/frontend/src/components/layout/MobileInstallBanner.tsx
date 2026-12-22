@@ -1,3 +1,4 @@
+import { useT } from '@/i18n'
 import { useEffect, useState } from 'react'
 import { Download, X, Share } from 'lucide-react'
 import { canPromptInstall, promptInstall, isIosDevice, isStandalone } from '@/lib/pwa'
@@ -9,6 +10,7 @@ const DISMISS_KEY = 'pwa-install-dismissed'
 // dismissible for good. Android/Chrome get a real install button; iOS Safari has
 // no install API, so it gets the manual "Share → Add to Home Screen" hint.
 export function MobileInstallBanner({ bottomOffset }: { bottomOffset: number }) {
+  const t = useT()
   const [available, setAvailable] = useState(canPromptInstall())
   const [dismissed, setDismissed] = useState(() => localStorage.getItem(DISMISS_KEY) === '1')
   const ios = isIosDevice()
@@ -41,21 +43,21 @@ export function MobileInstallBanner({ bottomOffset }: { bottomOffset: number }) 
           <Download size={18} />
         </div>
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-slate-100 leading-tight">Установить SinoutX</p>
+          <p className="text-sm font-medium text-slate-100 leading-tight">{t.interfaceLabels.installApp}</p>
           {ios && !available ? (
             <p className="text-[11px] text-slate-400 leading-tight mt-0.5 flex items-center gap-1">
-              Нажми <Share size={11} className="inline" /> → «На экран „Домой“»
+              {t.interfaceLabels.tap} <Share size={11} className="inline" /> → {t.interfaceLabels.homeScreen}
             </p>
           ) : (
-            <p className="text-[11px] text-slate-400 leading-tight mt-0.5">Как приложение, на весь экран</p>
+            <p className="text-[11px] text-slate-400 leading-tight mt-0.5">{t.interfaceLabels.fullScreen}</p>
           )}
         </div>
         {available && (
           <button onClick={install} className="btn btn-primary text-xs font-semibold px-3 py-1.5 rounded-lg flex-shrink-0">
-            Установить
+            {t.interfaceLabels.install}
           </button>
         )}
-        <button onClick={close} className="p-1 text-slate-500 hover:text-slate-300 flex-shrink-0" aria-label="Закрыть">
+        <button onClick={close} className="p-1 text-slate-500 hover:text-slate-300 flex-shrink-0" aria-label={t.common.close}>
           <X size={16} />
         </button>
       </div>

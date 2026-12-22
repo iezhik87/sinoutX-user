@@ -1,3 +1,4 @@
+import { pageAccessHooks } from './page-access.js'
 import { Server } from '@hocuspocus/server'
 import { Database } from '@hocuspocus/extension-database'
 import { TiptapTransformer } from '@hocuspocus/transformer'
@@ -36,25 +37,6 @@ function verifyJwt(token) {
   } catch {
     return null
   }
-}
-
-// May this user open this page? Access = member of the page's workspace OR of the
-// specific project it lives in (projects can be shared independently). Mirrors the
-// backend's access model (Workspace has no owner column — membership is the truth).
-async function userMayAccessPage(pageId, userId) {
-  const { rows } = await pool.query(
-    `SELECT 1
-       FROM pages p
-       JOIN projects pr ON pr.id = p.project_id
-      WHERE p.id = $1 AND p.is_deleted = false
-        AND (
-          EXISTS (SELECT 1 FROM workspace_members wm WHERE wm.workspace_id = pr.workspace_id AND wm.user_id = $2)
-          OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = pr.id AND pm.user_id = $2)
-        )
-      LIMIT 1`,
-    [pageId, userId]
-  )
-  return rows.length > 0
 }
 
 // Страховка: для realtime-сервиса доступность важнее fail-fast. Одна ошибка в
@@ -131,17 +113,7 @@ const server = new Server({
   port: parseInt(process.env.PORT ?? '3012', 10),
   quiet: false,
 
-  async onAuthenticate({ documentName, token }) {
-    // 1) Who are you? A valid, unexpired JWT signed by our backend.
-    const payload = verifyJwt(token)
-    if (!payload?.id) throw new Error('Unauthorized: valid token required')
-    // 2) May you touch THIS page? Membership of its workspace or project.
-    if (!(await userMayAccessPage(documentName, payload.id))) {
-      throw new Error('Forbidden: no access to this page')
-    }
-    // Hand context to later hooks (e.g. attribution) if ever needed.
-    return { user: { id: payload.id, name: payload.name } }
-  },
+  ...pageAccessHooks(pool, verifyJwt),
 
   async onDisconnect({ documentName, document: ydoc, clientsCount }) {
     // Присутствие берётся живьём из Yjs awareness (см. HTTP API ниже), отдельная
@@ -149,6 +121,8 @@ const server = new Server({
     // роняла ВЕСЬ процесс на каждом отключении (connection здесь undefined в
     // Hocuspocus v4), из-за чего сервил уходил в петлю рестарта и отдавал 502.
     if (clientsCount > 0) return
+    // A viewer may be first to open a legacy page with no shared state yet.
+    if (!ydoc.getXmlFragment('default').length && !ydoc.getMap('_seed').get('done')) return
     // Last client disconnected — save version immediately
     try {
       const content = TiptapTransformer.fromYdoc(ydoc, 'default')

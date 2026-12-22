@@ -1,3 +1,4 @@
+import { getIntlLocale } from '@/i18n/dateLocale'
 import { useState, useEffect, useMemo, useRef, Fragment } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Users, Settings, Shield, Trash2, UserCheck, UserX, Key, Save, RefreshCw, Check, UserPlus, X, Eye, EyeOff, Copy, ClipboardList, Loader2, Database, Download, Upload, RotateCcw, Clock, Activity, Cpu, MemoryStick, Network, HardDrive, AlertTriangle, Coins, Bot, Star } from 'lucide-react'
@@ -8,7 +9,7 @@ import { ModelFilterControls } from '@/components/settings/ModelFilterControls'
 import { WorkerBenchmarkHint } from '@/components/settings/WorkerBenchmarkHint'
 import { SearchHistoryTab } from '@/components/admin/SearchHistoryTab'
 import { WORKER_FIELDS, workerNames, workerFilters, type WorkerField } from '@/lib/workerProfiles'
-import { emptyModelFilters, matchesModelFilters, compareModelPrice } from '@/lib/modelFilters'
+import { emptyModelFilters, filterCatalog, compareModelPrice } from '@/lib/modelFilters'
 import { BENCHMARK_TASKS, taskBenchmark, compareBenchmark, type ModelBenchmark } from '@/lib/modelBenchmarks'
 import { Modal } from '@/components/common/Modal'
 import { useAuthStore } from '@/stores/authStore'
@@ -17,6 +18,8 @@ import { cn } from '@/lib/utils'
 import { formatDistanceToNow } from 'date-fns'
 import { ru, enUS, be } from 'date-fns/locale'
 import { useT } from '@/i18n'
+import type { RecordedMonth } from '@/lib/tariffScenarios'
+import { TariffScenarios } from '@/components/admin/TariffScenarios'
 import { useLanguageStore } from '@/stores/languageStore'
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -53,14 +56,14 @@ interface UpdateUserData {
 }
 
 // Gateable capabilities + their base default (must mirror backend plans.ts).
-const GATEABLE_CAPS: { cap: string; label: string }[] = [
-  { cap: 'assistant_full', label: 'Полный ассистент (скилы/триггеры)' },
-  { cap: 'code_exec:python', label: 'Скрипты Python (песочница)' },
-  { cap: 'code_exec:bash', label: 'Bash (только self-hosted)' },
-  { cap: 'code_exec:net', label: 'Интернет в скриптах (послабление)' },
-  { cap: 'vault:reveal', label: 'Выдавать пароли из Сейфа (get_secret)' },
-  { cap: 'managed_tokens', label: 'Биллинг токенов (cloud payg)' },
-]
+const GATEABLE_CAPS = [
+  { cap: 'assistant_full', label: 'assistant' },
+  { cap: 'code_exec:python', label: 'python' },
+  { cap: 'code_exec:bash', label: 'bash' },
+  { cap: 'code_exec:net', label: 'network' },
+  { cap: 'vault:reveal', label: 'vault' },
+  { cap: 'managed_tokens', label: 'tokens' },
+] as const
 const BASE_CAPS = ['assistant_full']
 
 // Effective on/off for a capability given the user's override (admin = always on).
@@ -653,6 +656,7 @@ function UsersTab({ currentUserId, currentRole }: { currentUserId: string; curre
 
 function EditUserModal({ user, currentRole, onClose }: { user: AdminUser; currentRole: string; onClose: () => void }) {
   const qc = useQueryClient()
+  const labels = useT().interfaceLabels
   const u = useT().admin.users
   const [form, setForm] = useState({
     name: user.name,
@@ -779,15 +783,15 @@ function EditUserModal({ user, currentRole, onClose }: { user: AdminUser; curren
           </div>
 
           <div>
-            <label className="block text-xs text-slate-400 mb-1.5">Возможности агента (capabilities)</label>
+            <label className="block text-xs text-slate-400 mb-1.5">{labels.capabilities}</label>
             {user.role === 'OWNER' || user.role === 'ADMIN'
-              ? <p className="text-[11px] text-amber-400/80">Админ — все возможности всегда включены.</p>
+              ? <p className="text-[11px] text-amber-400/80">{labels.adminCaps}</p>
               : <div className="space-y-1">
                   {GATEABLE_CAPS.map(({ cap, label }) => (
                     <label key={cap} className="flex items-center gap-2 text-xs text-slate-300">
                       <input type="checkbox" checked={capOn(user, cap)}
                         onChange={(e) => mutation.mutate({ capabilities: toggleCap(user, cap, e.target.checked) })} />
-                      <span>{label}</span>
+                      <span>{labels[label]}</span>
                       <code className="text-[10px] text-slate-600">{cap}</code>
                     </label>
                   ))}
@@ -1376,7 +1380,6 @@ function ModelCatalogCard() {
     const filtered = models.filter((m) => {
       if (needle && !m.id.toLowerCase().includes(needle) && !m.name.toLowerCase().includes(needle)) return false
       if (vendor && m.vendor !== vendor) return false
-      if (!matchesModelFilters(m, filters)) return false
       const st = starsOf(m.id)
       if (rating === 'rated' && !st) return false
       if (rating === 'unrated' && st) return false
@@ -1393,7 +1396,7 @@ function ModelCatalogCard() {
       // number: Infinity − Infinity is NaN, and one NaN unsettles the whole sort.
       return price === 0 ? 1e9 * stars : stars / price
     }
-    return [...filtered].sort((a, b) => {
+    return filterCatalog(filtered, filters, m=>m).sort((a, b) => {
       if (sort === 'value') return val(b) - val(a)
       if (sort === 'quality' || sort === 'qualityAsc') return compareBenchmark(a, b, filters.benchmarkTask, sort === 'qualityAsc')
       // Equal stars are broken by price, so the cheaper of two equals wins.
@@ -2361,7 +2364,7 @@ interface UsageData {
   days: number | null
   historyFrom: string | null
   historyUntil: string | null
-  monthly: (Omit<UsageRow, 'userId' | 'email' | 'name'> & { month: string })[]
+  monthly: (Omit<UsageRow, 'userId' | 'email' | 'name'> & RecordedMonth)[]
   marginPercent: number
   totals: { answers: number; costUsd: number; byokCostUsd: number; chargedUsd: number }
   byUser: UsageRow[]
@@ -2371,9 +2374,9 @@ interface UsageData {
 // Answers cost fractions of a cent, so the usual 2-decimal money format would
 // render every row as "$0.00". Four decimals until the numbers grow up.
 const usd = (n: number) => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })
-const num = (n: number) => n.toLocaleString('ru-RU')
-
 function UsageTab() {
+  const locale = getIntlLocale(useLanguageStore(s => s.language))
+  const num = new Intl.NumberFormat(locale).format
   const t = useT()
   const u = t.admin.usage
   const [period, setPeriod] = useState('all')
@@ -2412,6 +2415,9 @@ function UsageTab() {
         </>}
         <button type="button" onClick={() => void refetch()} disabled={!valid || isLoading} className="p-2 text-slate-400 hover:text-slate-200 disabled:opacity-40" aria-label={u.refresh}><RefreshCw size={16} /></button>
       </div>
+      <TariffScenarios locale={locale} month={period === 'month' && valid ? month : undefined}
+        recorded={isError || isLoading || !data ? undefined : data.monthly.find(row => row.month === month) ?? null}
+        minimumAccounts={data?.byUser.filter(row => row.userId !== null).length ?? 0} />
       {!valid ? <p className="text-sm text-amber-400">{u.invalidPeriod}</p>
         : isLoading ? <div className="flex justify-center py-10"><Loader2 size={20} className="animate-spin text-primary-500" /></div>
         : isError ? <p role="alert" className="text-sm text-red-400">{u.loadError}</p>

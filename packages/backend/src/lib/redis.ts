@@ -30,6 +30,7 @@ export async function connectRedis() {
 // ─── Pub/Sub helpers ─────────────────────────────────────────────────────────
 
 export type SinoutXEvent =
+  | { type:'file.updated'; workspaceId:string; fileId:string }
   | { type: 'event.updated'; workspaceId: string; projectId: string; eventId: string }
   | { type: 'page.updated'; workspaceId: string; projectId: string; pageId: string }
   | { type: 'page.created'; workspaceId: string; projectId: string; pageId: string }
@@ -49,4 +50,10 @@ export function channelFor(workspaceId: string): string {
 export async function publish(event: SinoutXEvent & { workspaceId: string }) {
   const channel = channelFor(event.workspaceId)
   await redisPub.publish(channel, JSON.stringify(event))
+}
+
+// Invalidate projections only after the database write has committed.
+// No names, storage paths or document contents are sent through pub/sub.
+export function fileChanged(workspaceId:string,fileId:string){
+  void publish({type:'file.updated',workspaceId,fileId}).catch(()=>{})
 }

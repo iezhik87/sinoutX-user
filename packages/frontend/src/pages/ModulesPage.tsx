@@ -1,3 +1,4 @@
+import { SettingsSectionTitle } from '@/components/settings/WorkspaceSettings'
 import { useState, useEffect, useRef } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -144,7 +145,7 @@ export function ModulesPage() {
   return (
     <div className="flex flex-col h-full">
       <Header
-        title={t.title}
+        title={<SettingsSectionTitle section="modules"/>}
         actions={
           <div className="flex items-center gap-2">
             <button onClick={() => setCreateOpen(true)} disabled={!currentWorkspaceId} className="btn-ghost flex items-center gap-2 text-sm px-3 py-1.5">

@@ -1,3 +1,4 @@
+import { useT } from '@/i18n'
 import { NodeViewWrapper } from '@tiptap/react'
 import { Music, Trash2 } from 'lucide-react'
 
@@ -8,6 +9,7 @@ export function AudioBlockView({
   node: { attrs: { src: string; title: string } }
   deleteNode: () => void
 }) {
+  const t = useT()
   return (
     <NodeViewWrapper className="my-3 group/audio" contentEditable={false}>
       <div className="rounded-xl overflow-hidden border border-slate-700 hover:border-slate-600 transition-colors bg-slate-800/40">
@@ -19,7 +21,7 @@ export function AudioBlockView({
           <button
             onMouseDown={(e) => { e.preventDefault(); deleteNode() }}
             className="p-1 text-slate-600 hover:text-red-400 transition-colors rounded opacity-0 group-hover/audio:opacity-100"
-            title="Удалить"
+            title={t.common.delete}
           >
             <Trash2 size={12} />
           </button>

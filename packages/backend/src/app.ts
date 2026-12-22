@@ -14,7 +14,7 @@ import { createAuthMiddleware, requestApiKey } from './middleware/authenticate.j
 import { isFrozen, primeFrozenCache } from './lib/frozen.js'
 import { primeBillingMode, isBillingEnabled } from './lib/billingMode.js'
 import { codeBillingState } from './lib/codeBilling.js'
-import { isSoloEdition, isLabEnabled } from './lib/edition.js'
+import { installEditionGuard, isSoloEdition, isLabEnabled } from './lib/edition.js'
 import { primeManaged } from './lib/managed.js'
 import { primePricing } from './lib/pricing.js'
 import { writeAuditLog } from './lib/audit.js'
@@ -33,7 +33,9 @@ import { calendarRoutes } from './modules/calendar/calendar.routes.js'
 import { budgetRoutes } from './modules/budget/budget.routes.js'
 import { noteRoutes } from './modules/note/note.routes.js'
 import { realtimeRoutes } from './modules/realtime/realtime.routes.js'
+import { officeRoutes } from './modules/upload/office.routes.js'
 import { uploadRoutes } from './modules/upload/upload.routes.js'
+import { mailRoutes } from './modules/mail/mail.routes.js'
 import { integrationRoutes } from './modules/integration/integration.routes.js'
 import { robotRoutes } from './modules/integration/robot.routes.js'
 import { llmRoutes } from './modules/llm/llm.routes.js'
@@ -46,6 +48,7 @@ import { exportRoutes } from './modules/export/export.routes.js'
 import { pageVersionRoutes } from './modules/page/page-version.routes.js'
 import { templateRoutes } from './modules/template/template.routes.js'
 import { backupRoutes } from './modules/backup/backup.routes.js'
+import { startJobWorker } from './modules/ai/background.js'
 import { aiRoutes } from './modules/ai/ai.routes.js'
 import { aiSettingsRoutes } from './modules/ai/ai-settings.routes.js'
 import { aiTemplateRoutes } from './modules/ai/ai-templates.routes.js'
@@ -78,6 +81,10 @@ const prisma = new PrismaClient({
 
 const app = Fastify({
   logger: {
+    serializers: {
+      req: (req) => ({method:req.method, url:req.url?.split('?')[0], host:req.hostname,
+        remoteAddress:req.ip, remotePort:req.socket?.remotePort}),
+    },
     level: config.NODE_ENV === 'development' ? 'debug' : 'info',
     ...(config.NODE_ENV === 'development' && {
       transport: {
@@ -162,6 +169,8 @@ async function bootstrap() {
     async (api) => {
       const authenticate = createAuthMiddleware(prisma)
 
+      installEditionGuard(api)
+
       // Routes that do NOT require authentication
       const PUBLIC_ROUTES: ReadonlySet<string> = new Set([
         'POST /auth/register',
@@ -177,6 +186,9 @@ async function bootstrap() {
         // Public instance flags read before login (cloud vs self-hosted): gates the
         // mobile app shell + PWA install, which are our-cloud-only.
         'GET /config',
+        // Dedicated short-lived office tickets and signed callbacks, verified by the handlers.
+        'GET /office/source/:id',
+        'POST /office/save/:id',
       ])
 
       const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
@@ -205,7 +217,7 @@ async function bootstrap() {
         // exportable. Only mutations are refused, and the two ways out —
         // topping up and logging out — stay open. Losing a person's notes over
         // $5 buys a refund request and a bad review, not a payment.
-        if (req.authUser && WRITE_METHODS.has(req.method) && await isFrozen(req.authUser.id)) {
+        if (!isSoloEdition() && req.authUser && WRITE_METHODS.has(req.method) && await isFrozen(req.authUser.id)) {
           const url = (req.routeOptions.url ?? '').replace('/api/v1', '')
           // An admin frozen by his own unpaid bill must still reach the admin
           // panel — that is where balances are credited. Lock him out of it and
@@ -219,7 +231,8 @@ async function bootstrap() {
               allowCodeBilling = mode.mode === 'subscription' && mode.subscriptionAvailable
             }
           }
-          const allowed = allowCodeBilling || FROZEN_ALLOWED.some((p) => url.startsWith(p)) || (isOperator && url.startsWith('/admin/'))
+          const mailReadOrDisconnect = ['/mail/accounts', '/mail/read', '/mail/list', '/mail/disconnect', '/mail/drafts', '/mail/draft/open', '/mail/draft/delete'].includes(url)
+          const allowed = mailReadOrDisconnect || allowCodeBilling || FROZEN_ALLOWED.some((p) => url.startsWith(p)) || (isOperator && url.startsWith('/admin/'))
           if (!allowed) {
             return reply.status(402).send({
               error: 'account_frozen',
@@ -272,7 +285,11 @@ async function bootstrap() {
 
       // Public instance config (no auth): what the client needs BEFORE login to
       // decide cloud-only behaviour (mobile shell, PWA install).
-      api.get('/config', async (_req, reply) => reply.send({ cloud: isBillingEnabled(), solo: isSoloEdition() }))
+      api.get('/config', async (_req, reply) => {
+        const solo = isSoloEdition()
+        const needsOwner = solo && !(await prisma.user.findFirst({ select: { id: true } }))
+        return reply.header('Cache-Control', 'no-store').send({ cloud: isBillingEnabled(), solo, needsOwner })
+      })
 
       // Auth routes (public: login/register; protected: me/api-keys)
       api.register((r) => authRoutes(r, prisma))
@@ -290,7 +307,9 @@ async function bootstrap() {
       api.register((r) => budgetRoutes(r, prisma))
       api.register((r) => noteRoutes(r, prisma))
       api.register((r) => uploadRoutes(r, prisma))
+      api.register((r) => officeRoutes(r, prisma))
       api.register((r) => integrationRoutes(r, prisma))
+      api.register((r) => mailRoutes(r, prisma), { prefix: '/mail' })
       api.register((r) => robotRoutes(r, prisma))
       api.register((r) => llmRoutes(r, prisma))
       api.register((r) => webSearchRoutes(r, prisma))
@@ -374,6 +393,8 @@ async function bootstrap() {
       .catch((e) => console.error('[integrations] secret sweep failed', e))
 
     startCronJobs(prisma)
+    const stopJobs=startJobWorker(prisma)
+    app.addHook('onClose',async()=>stopJobs())
 
     // Event-trigger dispatcher (agent 'trigger' skills react to workspace events)
     startTriggerDispatcher(prisma)

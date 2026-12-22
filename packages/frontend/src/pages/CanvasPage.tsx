@@ -1,15 +1,15 @@
-import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { stripLeadingEmoji } from '@/lib/displayText'
+import {SpaceModes,SpaceMap,type Mode} from './SpaceModes'
+import { BoardZoom } from './BoardZoom'
+import React, { useSyncExternalStore, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { BoardGallery, useBoardLabel } from './BoardGallery'
+import { RecordEditor, useBoardItems, MaterialPicker, useOpenRecord } from './BoardMaterials'
+import { BoardActions, frameNodes, FrameNode, BoardAI } from './BoardActions'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import ReactFlow, {
   Background,
-  Controls,
   MiniMap,
   addEdge,
-  useNodesState,
-  useEdgesState,
-  useReactFlow,
   ReactFlowProvider,
   Handle,
   Position,
@@ -21,7 +21,6 @@ import ReactFlow, {
   type OnNodesChange,
   type OnEdgesChange,
   BackgroundVariant,
-  Panel,
   ConnectionMode,
 } from 'reactflow'
 import { NodeResizer } from '@reactflow/node-resizer'
@@ -29,24 +28,27 @@ import '@reactflow/node-resizer/dist/style.css'
 import 'reactflow/dist/style.css'
 import {
   Plus, Trash2, Loader2, Pencil, Check, X, FileText, CheckSquare,
-  Paperclip, Link2, Type, StickyNote, Layers, ChevronDown,
-  Search, FolderKanban,
+  FileSpreadsheet, Link2, Type, StickyNote, Layers, ChevronDown,
+  FolderKanban, Undo2, Redo2, CalendarDays, Flag, LayoutGrid,
 } from 'lucide-react'
 import {
-  canvasApi, projectApi, pageApi, taskApi, noteApi, uploadApi, attachmentContentUrl,
-  type CanvasNode, type CanvasEdge, type CanvasViewport,
-  type Project, type Task, type Attachment,
+  canvasApi, attachmentContentUrl,
+  type Canvas, type CanvasMeta, type CanvasViewport,
+  type Attachment,
 } from '@/api/client'
 import { FileViewer } from '@/components/sources/FileViewer'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useCanvasStore } from '@/stores/canvasStore'
-import { toast } from '@/stores/toastStore'
+import { boardSession, type BoardSession } from '@/lib/boardSession'
+import { useAuthStore } from '@/stores/authStore'
+import { useLanguageStore } from '@/stores/languageStore'
+import './canvasPage.css'
 import { Header } from '@/components/layout/Header'
 import { useT } from '@/i18n'
 import { cn } from '@/lib/utils'
 
 const CanvasSaveCtx = React.createContext<{
-  save: (nodes: RFNode[], edges: RFEdge[]) => void
+  edit: BoardSession['edit']
 } | null>(null)
 
 const CanvasFileCtx = React.createContext<{
@@ -77,7 +79,6 @@ function NodeHandles() {
 function NoteNode({ data, selected, id }: NodeProps<Record<string, unknown>>) {
   const navigate = useNavigate()
   const ctx = useContext(CanvasSaveCtx)
-  const { setNodes, getEdges } = useReactFlow()
   const t = useT()
   const [editing, setEditing] = useState(false)
   const [editText, setEditText] = useState('')
@@ -85,29 +86,20 @@ function NoteNode({ data, selected, id }: NodeProps<Record<string, unknown>>) {
   const hasEntity = !!data.entityId
 
   function startEdit() {
-    if (hasEntity) { navigate('/notes'); return }
+    if (hasEntity) { navigate('/notes?noteId='+encodeURIComponent(String(data.entityId))); return }
     setEditText((data.preview as string) ?? '')
     setEditing(true)
   }
   function commitEdit() {
     setEditing(false)
-    setNodes((nds) => {
-      const next = nds.map((n) => n.id === id ? { ...n, data: { ...n.data, preview: editText } } : n)
-      ctx?.save(next, getEdges())
-      return next
-    })
+    if(editText!==(data.preview??''))ctx?.edit(id,{preview:editText})
   }
 
   return (
     <div onDoubleClick={startEdit} title={hasEntity ? t.canvas.doubleClickHint : t.canvas.notePlaceholder}
-      style={{ width: '100%', height: '100%', minWidth: 120, minHeight: 100, background: color, borderRadius: 2, boxShadow: selected ? '4px 4px 16px rgba(0,0,0,0.45), 0 0 0 2px #818cf8' : '4px 4px 12px rgba(0,0,0,0.25)', padding: '28px 12px 16px', position: 'relative', fontFamily: "'Segoe UI', sans-serif", cursor: 'pointer', boxSizing: 'border-box' }}>
+      style={{ width: '100%', height: '100%', minWidth: 120, minHeight: 100, background: color, borderRadius: 14, boxShadow: selected ? '4px 4px 16px rgba(0,0,0,0.45), 0 0 0 2px #818cf8' : '4px 4px 12px rgba(0,0,0,0.25)', padding: '28px 12px 16px', position: 'relative', fontFamily: "'Segoe UI', sans-serif", cursor: 'pointer', boxSizing: 'border-box' }}>
       <NodeResizer minWidth={120} minHeight={100} color="#818cf8" isVisible={selected} />
       <NodeHandles />
-      <div style={{ position: 'absolute', bottom: 0, right: 0, width: 0, height: 0, borderStyle: 'solid', borderWidth: '0 0 22px 22px', borderColor: 'transparent transparent rgba(0,0,0,0.15) transparent' }} />
-      <div style={{ position: 'absolute', top: -8, left: '50%', transform: 'translateX(-50%)', zIndex: 10 }}>
-        <div style={{ width: 16, height: 16, borderRadius: '50%', background: 'radial-gradient(circle at 35% 35%, #ef4444, #991b1b)', boxShadow: '0 1px 3px rgba(0,0,0,0.5)' }} />
-        <div style={{ width: 2, height: 8, background: '#78716c', margin: '0 auto', borderRadius: '0 0 1px 1px' }} />
-      </div>
       {editing ? (
         <textarea autoFocus value={editText} onChange={(e) => setEditText(e.target.value)}
           onBlur={commitEdit} onKeyDown={(e) => { if (e.key === 'Escape') setEditing(false) }}
@@ -116,7 +108,7 @@ function NoteNode({ data, selected, id }: NodeProps<Record<string, unknown>>) {
       ) : (
         <>
           {!!data.preview
-            ? <p style={{ fontSize: 11, color: 'rgba(0,0,0,0.58)', lineHeight: 1.5, wordBreak: 'break-word', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 6, WebkitBoxOrient: 'vertical' } as React.CSSProperties}>{data.preview as string}</p>
+            ? <p style={{ fontSize: 14, color: '#31273e', lineHeight: 1.5, wordBreak: 'break-word', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 6, WebkitBoxOrient: 'vertical' } as React.CSSProperties}>{data.preview as string}</p>
             : <p style={{ fontSize: 11, color: 'rgba(0,0,0,0.35)', fontStyle: 'italic' }}>{t.canvas.notePlaceholder}</p>
           }
         </>
@@ -126,30 +118,34 @@ function NoteNode({ data, selected, id }: NodeProps<Record<string, unknown>>) {
 }
 
 // ── PageNode ──────────────────────────────────────────────────────────────────
+type MiniBlock={kind:'row';cells:string[]}|{kind:'heading'|'text'|'bullet'|'todo'|'done';text:string}
 function PageNode({ data, selected }: NodeProps<Record<string, unknown>>) {
-  const navigate = useNavigate()
-  return (
-    <div onDoubleClick={() => data.entityId && navigate(`/pages/${data.entityId as string}`)}
-      style={{ width: '100%', height: '100%', minWidth: 160, minHeight: 100, background: 'var(--bg-surface)', border: `1px solid ${selected ? '#818cf8' : 'var(--border-default)'}`, borderRadius: 10, boxShadow: selected ? '0 0 0 2px #818cf8, 0 8px 24px rgba(0,0,0,0.12)' : 'var(--card-shadow)', overflow: 'hidden', cursor: 'pointer', position: 'relative', boxSizing: 'border-box' }}>
-      <NodeResizer minWidth={160} minHeight={100} color="#818cf8" isVisible={selected} />
-      <NodeHandles />
-      <div style={{ background: 'linear-gradient(90deg, #3b82f6 0%, #6366f1 100%)', height: 3 }} />
-      <div style={{ padding: '8px 12px 6px', borderBottom: '1px solid var(--border-subtle)' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 5, marginBottom: 2 }}>
-          <FileText size={11} style={{ color: '#6366f1', flexShrink: 0 }} />
-          <span style={{ fontSize: 10, color: '#6366f1', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-            {!!data.project ? (data.project as string) : 'Page'}
-          </span>
-        </div>
-        <p style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.3, wordBreak: 'break-word' }}>
-          {(data.title as string) || '—'}
-        </p>
+  const l=useBoardLabel()
+  const blocks=Array.isArray(data.thumbnail)?data.thumbnail as MiniBlock[]:[]
+  const key=String(data.entityId||data.title)
+  const variant=Array.from(key).reduce((v,c)=>(v*31+c.charCodeAt(0))%5,0)
+  const label=String(data.project||l('Документ','Document','Дакумент'))
+  return <div className="board-paper" data-tone={variant}>
+    <NodeResizer minWidth={160} minHeight={100} color="#818cf8" isVisible={selected}/>
+    <NodeHandles/>
+    <div className="paper-content" data-empty={!blocks.length}>
+      <div className="paper-cover">
+        <svg aria-hidden="true" viewBox="0 0 185 90" preserveAspectRatio="none">
+          <path d="M0 90Q34 74 64 56T125 62T185 38V90Z" fill="#fff" opacity=".34"/>
+          <path d="M0 90Q50 56 84 72T144 68T185 52V90Z" fill="#261354" opacity=".25"/>
+          <path d="M30 90Q85 53 126 74T185 69" stroke="white" fill="none" opacity=".65"/>
+        </svg>
+        <span>{typeof data.icon==='string'&&data.icon.length<=8&&data.icon?data.icon:<FileText size={14}/>}{label}</span>
+        {!blocks.length&&<strong>{String(data.title||'—')}</strong>}
       </div>
-      <div style={{ padding: '8px 12px 10px', display: 'flex', flexDirection: 'column', gap: 4 }}>
-        {[90, 75, 85, 60].map((w, i) => <div key={i} style={{ height: 3, width: `${w}%`, background: 'var(--border-default)', borderRadius: 2 }} />)}
-      </div>
+      {!!blocks.length&&<div className="paper-body">
+        <strong>{String(data.title||'—')}</strong>
+        {blocks.map((item,i)=>item?.kind==='row'&&Array.isArray(item.cells)?
+          <div key={i} className="paper-row">{item.cells.map((cell,k)=><span key={k}>{String(cell)}</span>)}</div>:
+          item&&'text' in item&&<p key={i} data-kind={item.kind}>{String(item.text)}</p>)}
+      </div>}
     </div>
-  )
+  </div>
 }
 
 // ── TaskNode ──────────────────────────────────────────────────────────────────
@@ -157,14 +153,15 @@ const STATUS_COLORS: Record<string, string> = { TODO: '#64748b', IN_PROGRESS: '#
 const PRIORITY_COLORS: Record<string, string> = { LOW: '#22c55e', MEDIUM: '#f59e0b', HIGH: '#ef4444', URGENT: '#dc2626' }
 
 function TaskNode({ data, selected }: NodeProps<Record<string, unknown>>) {
-  const navigate = useNavigate()
+  const l=useBoardLabel()
   const t = useT()
   const status = (data.status as string) ?? 'TODO'
   const priority = (data.priority as string) ?? 'MEDIUM'
-  const STATUS_LABELS: Record<string, string> = { TODO: t.canvas.statusTodo, IN_PROGRESS: t.canvas.statusInProgress, DONE: t.canvas.statusDone, CANCELLED: t.canvas.statusCancelled }
+  const priorities:Record<string,string>={URGENT:l('Срочно','Urgent','Тэрмінова'),HIGH:l('Высокий','High','Высокі'),MEDIUM:l('Средний','Medium','Сярэдні'),LOW:l('Низкий','Low','Нізкі')}
+  const STATUS_LABELS: Record<string, string> = { REVIEW:l('Проверка','Review','Праверка'), TODO: t.canvas.statusTodo, IN_PROGRESS: t.canvas.statusInProgress, DONE: t.canvas.statusDone, CANCELLED: t.canvas.statusCancelled }
   return (
-    <div onDoubleClick={() => data.projectId && navigate(`/projects/${data.projectId as string}/tasks`)}
-      style={{ width: 220, background: 'var(--bg-elevated)', border: `1px solid ${selected ? '#818cf8' : 'var(--border-default)'}`, borderLeft: `3px solid ${STATUS_COLORS[status] ?? '#64748b'}`, borderRadius: 8, padding: '10px 12px', boxShadow: selected ? '0 0 0 1px #818cf8, 0 8px 24px rgba(0,0,0,0.12)' : 'var(--card-shadow)', cursor: 'pointer', position: 'relative' }}>
+    <div
+      className="board-task" style={{ width: 220, border: `1px solid ${selected ? '#818cf8' : 'var(--border-default)'}`, borderLeft: `3px solid ${STATUS_COLORS[status] ?? '#64748b'}`, borderRadius: 8, padding: '10px 12px', boxShadow: selected ? '0 0 0 1px #818cf8, 0 8px 24px rgba(0,0,0,0.12)' : 'var(--card-shadow)', cursor: 'pointer', position: 'relative' }}>
       <NodeHandles />
       {!!data.project && <p style={{ fontSize: 10, color: 'var(--text-muted)', marginBottom: 4, fontWeight: 500 }}>{data.project as string}</p>}
       <div style={{ display: 'flex', alignItems: 'flex-start', gap: 7 }}>
@@ -173,9 +170,10 @@ function TaskNode({ data, selected }: NodeProps<Record<string, unknown>>) {
           {data.title as string}
         </p>
       </div>
+      {typeof data.dueDate==='string'&&<small>{new Date(data.dueDate).toLocaleDateString()}</small>}
       <div style={{ display: 'flex', gap: 5, marginTop: 8 }}>
         <span style={{ fontSize: 10, padding: '1px 6px', borderRadius: 4, background: `${STATUS_COLORS[status]}22`, color: STATUS_COLORS[status] ?? '#64748b', fontWeight: 600 }}>{STATUS_LABELS[status] ?? status}</span>
-        <span style={{ fontSize: 10, padding: '1px 6px', borderRadius: 4, background: `${PRIORITY_COLORS[priority]}22`, color: PRIORITY_COLORS[priority] ?? '#f59e0b', fontWeight: 600 }}>{priority}</span>
+        <span style={{ fontSize: 10, padding: '1px 6px', borderRadius: 4, background: `${PRIORITY_COLORS[priority]}22`, color: PRIORITY_COLORS[priority] ?? '#f59e0b', fontWeight: 600 }}>{priorities[priority]??priority}</span>
       </div>
     </div>
   )
@@ -183,6 +181,8 @@ function TaskNode({ data, selected }: NodeProps<Record<string, unknown>>) {
 
 // ── FileNode ──────────────────────────────────────────────────────────────────
 function FileNode({ data, selected }: NodeProps<Record<string, unknown>>) {
+  const ext=String(data.filename??'').split('.').pop()?.toUpperCase()??''
+  const sheet=['XLSX','CSV','ODS','XLS'].includes(ext)
   const fileCtx = useContext(CanvasFileCtx)
   const isImage = !!(data.mimeType && (data.mimeType as string).startsWith('image/'))
   // Internal files (saved attachments) resolve through the backend proxy with a
@@ -195,11 +195,12 @@ function FileNode({ data, selected }: NodeProps<Record<string, unknown>>) {
       <NodeHandles />
       {isImage && <NodeResizer minWidth={80} minHeight={60} color="#818cf8" isVisible={selected} />}
       {isImage && imgSrc ? (
-        <img src={imgSrc} alt={data.filename as string} style={{ width: '100%', height: '100%', objectFit: 'fill', display: 'block', minHeight: 80, borderRadius: 7 }} />
+        <img src={imgSrc} alt={data.filename as string} style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block', minHeight: 80, borderRadius: 7 }} />
       ) : (
         <>
-          <div style={{ height: 60, background: 'var(--bg-elevated)', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '8px 8px 0 0', overflow: 'hidden' }}>
-            <Paperclip size={24} style={{ color: 'var(--text-muted)' }} />
+          <div className="board-format" data-format={sheet?'sheet':ext==='PDF'?'pdf':['PPT','PPTX'].includes(ext)?'slides':'document'}>
+            {sheet?<FileSpreadsheet size={26}/>:<FileText size={26}/>}
+            <b>{ext.slice(0,6)}</b>
           </div>
           <div style={{ padding: '8px 10px' }}>
             <p style={{ fontSize: 12, fontWeight: 500, color: 'var(--text-primary)', wordBreak: 'break-all', lineHeight: 1.3 }}>{data.filename as string}</p>
@@ -214,7 +215,7 @@ function FileNode({ data, selected }: NodeProps<Record<string, unknown>>) {
 // ── LinkNode ──────────────────────────────────────────────────────────────────
 function LinkNode({ data, selected }: NodeProps<Record<string, unknown>>) {
   return (
-    <div onDoubleClick={() => data.url && window.open(data.url as string, '_blank')}
+    <div onDoubleClick={() => typeof data.url==='string' && /^https?:\/\//i.test(data.url) && window.open(data.url, '_blank','noopener,noreferrer')}
       style={{ width: 220, background: 'var(--bg-surface)', border: `1px solid ${selected ? '#818cf8' : 'var(--border-default)'}`, borderRadius: 10, padding: '10px 12px', boxShadow: selected ? '0 0 0 2px #818cf8, 0 8px 24px rgba(0,0,0,0.12)' : 'var(--card-shadow)', cursor: 'pointer', position: 'relative' }}>
       <NodeHandles />
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
@@ -230,18 +231,13 @@ function LinkNode({ data, selected }: NodeProps<Record<string, unknown>>) {
 // ── TextNode ──────────────────────────────────────────────────────────────────
 function TextNode({ data, selected, id }: NodeProps<Record<string, unknown>>) {
   const ctx = useContext(CanvasSaveCtx)
-  const { setNodes, getEdges } = useReactFlow()
   const t = useT()
   const [editing, setEditing] = useState(false)
   const [editText, setEditText] = useState('')
 
   function commitEdit() {
     setEditing(false)
-    setNodes((nds) => {
-      const next = nds.map((n) => n.id === id ? { ...n, data: { ...n.data, text: editText } } : n)
-      ctx?.save(next, getEdges())
-      return next
-    })
+    if(editText!==(data.text??''))ctx?.edit(id,{text:editText})
   }
 
   return (
@@ -262,7 +258,17 @@ function TextNode({ data, selected, id }: NodeProps<Record<string, unknown>>) {
   )
 }
 
-const NODE_TYPES: NodeTypes = { note: NoteNode, page: PageNode, task: TaskNode, file: FileNode, link: LinkNode, text: TextNode }
+function ReferenceNode({data,selected,type}: NodeProps){
+  const l=useBoardLabel()
+  const Icon=type==='project'?FolderKanban:type==='event'?CalendarDays:Flag
+  return <div className="board-reference" data-kind={type} data-active={selected}>
+    <NodeHandles/>
+    <small><Icon size={13}/>{type==='unavailable'?'—':type==='project'?l('Проект','Project','Праект'):type==='event'?l('Событие','Event','Падзея'):l('Решение','Decision','Рашэнне')}</small>
+    <strong>{data.title}</strong>
+    <p>{type==='project'?l('Открытых задач','Open tasks','Адкрытых задач')+' · '+data.openTasks:type==='event'?new Date(data.startAt).toLocaleString():data.reason}</p>
+  </div>
+}
+const NODE_TYPES: NodeTypes = { frame:FrameNode,unavailable:ReferenceNode,event:ReferenceNode,project:ReferenceNode,decision:ReferenceNode, note: NoteNode, page: PageNode, task: TaskNode, file: FileNode, link: LinkNode, text: TextNode }
 
 // ── AddLinkPanel ──────────────────────────────────────────────────────────────
 function AddLinkPanel({ onAdd, onClose }: { onAdd: (url: string, title: string) => void; onClose: () => void }) {
@@ -300,212 +306,17 @@ function AddLinkPanel({ onAdd, onClose }: { onAdd: (url: string, title: string) 
   )
 }
 
-// ── ContentPicker ─────────────────────────────────────────────────────────────
-function ContentPicker({ onAdd, existingEntityIds, workspaceId, onClose }: {
-  onAdd: (node: Omit<RFNode, 'id' | 'position'>) => void
-  existingEntityIds: Set<string>
-  workspaceId: string
-  onClose: () => void
-}) {
-  const t = useT()
-  const [search, setSearch] = useState('')
-  const [activeTab, setActiveTab] = useState<'pages' | 'tasks' | 'notes' | 'files'>('pages')
-  const [selectedProject, setSelectedProject] = useState<string | null>(null)
-
-  const { data: projects = [] } = useQuery({
-    queryKey: ['projects-for-canvas', workspaceId],
-    queryFn: () => projectApi.listByWorkspace(workspaceId),
-    staleTime: 30_000,
-  })
-  const activeProjects = projects.filter((p) => p.status === 'ACTIVE')
-
-  useEffect(() => {
-    if (activeProjects.length > 0 && !selectedProject) setSelectedProject(activeProjects[0].id)
-  }, [activeProjects]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const { data: pages = [] } = useQuery({
-    queryKey: ['canvas-picker-pages', selectedProject],
-    queryFn: () => pageApi.listByProject(selectedProject!),
-    enabled: !!selectedProject && activeTab === 'pages',
-  })
-  const { data: tasksData } = useQuery({
-    queryKey: ['canvas-picker-tasks', selectedProject],
-    queryFn: () => taskApi.list({ projectId: selectedProject!, limit: 100 }),
-    enabled: !!selectedProject && activeTab === 'tasks',
-  })
-  const { data: notes = [] } = useQuery({
-    queryKey: ['canvas-picker-notes', workspaceId, selectedProject, activeTab],
-    queryFn: () => noteApi.list({ workspaceId, projectId: selectedProject ?? undefined }),
-    enabled: activeTab === 'notes',
-    staleTime: 30_000,
-  })
-  const { data: files = [] } = useQuery({
-    queryKey: ['canvas-picker-files', workspaceId, selectedProject, activeTab],
-    queryFn: () => uploadApi.list({ workspaceId, projectId: selectedProject ?? undefined }),
-    enabled: activeTab === 'files',
-    staleTime: 30_000,
-  })
-
-  const tasks = tasksData?.items ?? []
-  const q = search.toLowerCase()
-  const filteredPages = pages.filter((p) => !q || p.title.toLowerCase().includes(q))
-  const filteredTasks = tasks.filter((task: Task) => !q || task.title.toLowerCase().includes(q))
-  const filteredNotes = notes.filter((n) => !q || getTextPreview(n.content).toLowerCase().includes(q))
-  const filteredFiles = files.filter((f) => !q || f.filename.toLowerCase().includes(q))
-
-  const selectedProjectObj = activeProjects.find((p) => p.id === selectedProject)
-
-  function addPage(p: typeof pages[0], project: Project) {
-    onAdd({ type: 'page', data: { entityId: p.id, title: p.title, icon: p.icon ?? undefined, project: project.name }, style: { width: 200, height: 120 } })
-  }
-  function addTask(task: Task, project: Project) {
-    onAdd({ type: 'task', data: { entityId: task.id, title: task.title, status: task.status, priority: task.priority, projectId: task.projectId, project: project.name } })
-  }
-  function addNote(note: { id: string; content: Record<string, unknown>; color: string | null }) {
-    onAdd({ type: 'note', data: { entityId: note.id, preview: getTextPreview(note.content), color: note.color ?? '#fef08a' }, style: { width: 180, height: 150 } })
-  }
-  function addFile(file: typeof files[0]) {
-    const isImg = file.mimeType.startsWith('image/')
-    onAdd({ type: 'file', data: { entityId: file.id, filename: file.filename, mimeType: file.mimeType, size: file.size, url: file.url }, ...(isImg ? { style: { width: 240, height: 180 } } : {}) })
-  }
-
-  const TABS = [
-    { id: 'pages', label: t.canvas.pickerPages },
-    { id: 'tasks', label: t.canvas.pickerTasks },
-    { id: 'notes', label: t.canvas.pickerNotes },
-    { id: 'files', label: t.canvas.pickerFiles },
-  ] as const
-
-  return (
-    <div style={{ position: 'absolute', right: 0, top: 0, bottom: 0, width: 320, zIndex: 20, background: 'var(--bg-surface)', borderLeft: '1px solid var(--border-default)', display: 'flex', flexDirection: 'column', boxShadow: '-4px 0 20px rgba(0,0,0,0.12)' }}>
-      <div style={{ padding: '12px 14px 10px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', alignItems: 'center', gap: 8 }}>
-        <Plus size={14} style={{ color: '#6366f1' }} />
-        <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)', flex: 1 }}>{t.canvas.pickerTitle}</span>
-        <button onClick={onClose} style={{ color: 'var(--text-muted)', padding: 4, cursor: 'pointer', background: 'none', border: 'none' }}><X size={14} /></button>
-      </div>
-
-      <div style={{ padding: '8px 12px', borderBottom: '1px solid var(--border-subtle)', position: 'relative' }}>
-        <Search size={11} style={{ position: 'absolute', left: 20, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-muted)', pointerEvents: 'none' }} />
-        <input type="text" value={search} onChange={(e) => setSearch(e.target.value)} placeholder={t.canvas.pickerSearch}
-          style={{ width: '100%', background: 'var(--input-bg)', border: '1px solid var(--input-border)', borderRadius: 6, padding: '5px 8px 5px 24px', fontSize: 12, color: 'var(--input-text)', outline: 'none' }} />
-      </div>
-
-      <div style={{ display: 'flex', borderBottom: '1px solid var(--border-subtle)', overflowX: 'auto' }}>
-        {TABS.map((tab) => (
-          <button key={tab.id} onClick={() => setActiveTab(tab.id)}
-            style={{ flex: 1, padding: '7px 4px', fontSize: 11, fontWeight: 500, cursor: 'pointer', background: 'none', border: 'none', borderBottom: activeTab === tab.id ? '2px solid #6366f1' : '2px solid transparent', color: activeTab === tab.id ? '#6366f1' : 'var(--text-muted)', transition: 'all 0.15s', whiteSpace: 'nowrap' }}>
-            {tab.label}
-          </button>
-        ))}
-      </div>
-
-      {/* Project selector */}
-      <div style={{ padding: '6px 8px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', gap: 4, overflowX: 'auto' }}>
-        {(activeTab === 'notes' || activeTab === 'files') && (
-          <button onClick={() => setSelectedProject(null)}
-            style={{ flexShrink: 0, fontSize: 11, padding: '3px 8px', borderRadius: 5, cursor: 'pointer', background: selectedProject === null ? '#6366f1' : 'var(--bg-elevated)', border: `1px solid ${selectedProject === null ? '#6366f1' : 'var(--border-default)'}`, color: selectedProject === null ? '#fff' : 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-            {t.canvas.allProjects}
-          </button>
-        )}
-        {activeProjects.map((p) => (
-          <button key={p.id} onClick={() => setSelectedProject(p.id)}
-            style={{ flexShrink: 0, fontSize: 11, padding: '3px 8px', borderRadius: 5, cursor: 'pointer', background: selectedProject === p.id ? '#6366f1' : 'var(--bg-elevated)', border: `1px solid ${selectedProject === p.id ? '#6366f1' : 'var(--border-default)'}`, color: selectedProject === p.id ? '#fff' : 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
-            {p.name}
-          </button>
-        ))}
-      </div>
-
-      <div style={{ flex: 1, overflowY: 'auto', padding: '4px 0' }}>
-        {activeTab === 'pages' && filteredPages.map((page) => {
-          const added = existingEntityIds.has(page.id)
-          return (
-            <div key={page.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px', opacity: added ? 0.5 : 1 }} className={!added ? 'hover:bg-black/5' : undefined}>
-              <FileText size={13} style={{ color: '#6366f1', flexShrink: 0 }} />
-              <span style={{ flex: 1, fontSize: 12, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{stripLeadingEmoji(page.title) || '—'}</span>
-              {added ? <Check size={12} style={{ color: '#22c55e', flexShrink: 0 }} /> : (
-                <button onClick={() => selectedProjectObj && addPage(page, selectedProjectObj)}
-                  style={{ flexShrink: 0, padding: '2px 8px', borderRadius: 4, background: '#6366f1', border: 'none', color: '#fff', fontSize: 10, cursor: 'pointer' }}>{t.canvas.pickerAdd}</button>
-              )}
-            </div>
-          )
-        })}
-
-        {activeTab === 'tasks' && filteredTasks.map((task: Task) => {
-          const added = existingEntityIds.has(task.id)
-          return (
-            <div key={task.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px', opacity: added ? 0.5 : 1 }} className={!added ? 'hover:bg-black/5' : undefined}>
-              <div style={{ width: 8, height: 8, borderRadius: '50%', background: STATUS_COLORS[task.status] ?? '#64748b', flexShrink: 0 }} />
-              <span style={{ flex: 1, fontSize: 12, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{task.title}</span>
-              {added ? <Check size={12} style={{ color: '#22c55e', flexShrink: 0 }} /> : (
-                <button onClick={() => selectedProjectObj && addTask(task, selectedProjectObj)}
-                  style={{ flexShrink: 0, padding: '2px 8px', borderRadius: 4, background: '#6366f1', border: 'none', color: '#fff', fontSize: 10, cursor: 'pointer' }}>{t.canvas.pickerAdd}</button>
-              )}
-            </div>
-          )
-        })}
-
-        {activeTab === 'notes' && filteredNotes.map((note) => {
-          const added = existingEntityIds.has(note.id)
-          const preview = getTextPreview(note.content)
-          return (
-            <div key={note.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px', opacity: added ? 0.5 : 1 }} className={!added ? 'hover:bg-black/5' : undefined}>
-              <StickyNote size={12} style={{ color: '#f59e0b', flexShrink: 0 }} />
-              <span style={{ flex: 1, fontSize: 12, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{preview || t.canvas.pickerEmptyNote}</span>
-              {added ? <Check size={12} style={{ color: '#22c55e', flexShrink: 0 }} /> : (
-                <button onClick={() => addNote(note)}
-                  style={{ flexShrink: 0, padding: '2px 8px', borderRadius: 4, background: '#6366f1', border: 'none', color: '#fff', fontSize: 10, cursor: 'pointer' }}>{t.canvas.pickerAdd}</button>
-              )}
-            </div>
-          )
-        })}
-
-        {activeTab === 'files' && filteredFiles.map((file) => {
-          const added = existingEntityIds.has(file.id)
-          const isImg = file.mimeType.startsWith('image/')
-          return (
-            <div key={file.id} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '7px 14px', opacity: added ? 0.5 : 1 }} className={!added ? 'hover:bg-black/5' : undefined}>
-              {isImg
-                ? <img src={file.url} alt={file.filename} style={{ width: 28, height: 28, objectFit: 'cover', borderRadius: 4, flexShrink: 0 }} />
-                : <Paperclip size={13} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-              }
-              <span style={{ flex: 1, fontSize: 12, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file.filename}</span>
-              {added ? <Check size={12} style={{ color: '#22c55e', flexShrink: 0 }} /> : (
-                <button onClick={() => addFile(file)}
-                  style={{ flexShrink: 0, padding: '2px 8px', borderRadius: 4, background: '#6366f1', border: 'none', color: '#fff', fontSize: 10, cursor: 'pointer' }}>{t.canvas.pickerAdd}</button>
-              )}
-            </div>
-          )
-        })}
-
-        {activeTab === 'pages' && filteredPages.length === 0 && <p style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 12, padding: '24px 16px' }}>{t.canvas.pickerNoPages}</p>}
-        {activeTab === 'tasks' && filteredTasks.length === 0 && <p style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 12, padding: '24px 16px' }}>{t.canvas.pickerNoTasks}</p>}
-        {activeTab === 'notes' && filteredNotes.length === 0 && <p style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 12, padding: '24px 16px' }}>{t.canvas.pickerNoNotes}</p>}
-        {activeTab === 'files' && filteredFiles.length === 0 && <p style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 12, padding: '24px 16px' }}>{t.canvas.pickerNoFiles}</p>}
-      </div>
-    </div>
-  )
-}
-
-function getTextPreview(content: Record<string, unknown>): string {
-  try {
-    const nodes = (content?.content as { type: string; content?: { text?: string }[] }[]) ?? []
-    const texts: string[] = []
-    for (const node of nodes) {
-      if (node.content) for (const leaf of node.content) { if (leaf.text) texts.push(leaf.text) }
-      if (texts.join(' ').length > 120) break
-    }
-    return texts.join(' ').slice(0, 120)
-  } catch { return '' }
-}
-
 // ── EdgeColorPanel ─────────────────────────────────────────────────────────────
-function EdgeColorPanel({ edgeId, currentColor, onColorChange, onClose }: {
+function EdgeColorPanel({ edgeId, label, onLabel, currentColor, onColorChange, onClose }: {
+  label:string;onLabel:(name:string)=>void
   edgeId: string; currentColor: string
   onColorChange: (id: string, color: string) => void; onClose: () => void
 }) {
-  const t = useT()
+  const t=useT(),l=useBoardLabel()
   return (
-    <div style={{ position: 'absolute', top: 12, left: '50%', transform: 'translateX(-50%)', zIndex: 30, background: 'var(--bg-surface)', border: '1px solid var(--border-default)', borderRadius: 10, padding: '8px 12px', display: 'flex', alignItems: 'center', gap: 8, boxShadow: '0 4px 20px rgba(0,0,0,0.15)' }}>
+    <div className="idea-edge">
+      <input key={edgeId} defaultValue={label} className="input" maxLength={120} placeholder={l('Подпись связи','Connection label','Подпіс сувязі')}
+        onBlur={e=>{if(e.target.value!==label)onLabel(e.target.value)}} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}}/>
       <span style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{t.canvas.edgeColorLabel}:</span>
       <div style={{ display: 'flex', gap: 5 }}>
         {EDGE_COLORS.map((c) => (
@@ -519,25 +330,33 @@ function EdgeColorPanel({ edgeId, currentColor, onColorChange, onClose }: {
 }
 
 // ── CanvasInner ────────────────────────────────────────────────────────────────
-function CanvasInner({ nodes, setNodes, onNodesChange, edges, setEdges, onEdgesChange, onConnect, scheduleSave, saveNow, pickerOpen, workspaceId, onAddNode, onClosePicker, addLinkOpen, onCloseLinkPanel, onViewportChange }: {
-  nodes: RFNode[]; setNodes: React.Dispatch<React.SetStateAction<RFNode[]>>
-  onNodesChange: OnNodesChange; edges: RFEdge[]; setEdges: React.Dispatch<React.SetStateAction<RFEdge[]>>
+function CanvasInner({ nodes, onNodesChange, edges, setEdges, onEdgesChange, onConnect, session, board, present, setPresent, pickerOpen, workspaceId, onAddNode, onClosePicker, addLinkOpen, onCloseLinkPanel, onViewportChange }: {
+  nodes: RFNode[]
+  onNodesChange: OnNodesChange; edges: RFEdge[]; setEdges: BoardSession['setEdges']
   onEdgesChange: OnEdgesChange; onConnect: (params: Connection) => void
-  scheduleSave: (nds: RFNode[], eds: RFEdge[]) => void
-  saveNow: (nds: RFNode[], eds: RFEdge[]) => void
+  session: BoardSession;board:Canvas;present:boolean;setPresent:(value:boolean)=>void
   pickerOpen: boolean; workspaceId: string
   onAddNode: (node: Omit<RFNode, 'id' | 'position'>) => void; onClosePicker: () => void
   addLinkOpen: boolean; onCloseLinkPanel: () => void
   onViewportChange: (vp: CanvasViewport) => void
 }) {
-  const t = useT()
+  const l=useBoardLabel()
+  const [record,setRecord]=useState<RFNode>()
+  const [ai,setAi]=useState(false)
+  const [closed,setClosed]=useState(new Set<string>())
+  const openRecord=useOpenRecord(setRecord)
+  const live=useBoardItems(board.id,nodes)
+  const rendered=frameNodes(live.map(n=>n.data.missing?{...n,type:'unavailable',
+    data:{...n.data,title:l('Источник недоступен','Source unavailable','Крыніца недаступная'),reason:''}}:n),closed,name=>setClosed(prev=>{
+    const next=new Set(prev)
+    if(next.has(name))next.delete(name)
+    else next.add(name)
+    return next
+  }))
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null)
   const [viewingFile, setViewingFile] = useState<Attachment | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
-  const saveRef = useRef(scheduleSave)
-  useEffect(() => { saveRef.current = scheduleSave }, [scheduleSave])
-
-  const ctxValue = useMemo(() => ({ save: (nds: RFNode[], eds: RFEdge[]) => saveRef.current(nds, eds) }), [])
+  const ctxValue = useMemo(() => ({ edit: session.edit }), [session])
   const fileCtxValue = useMemo(() => ({
     openFile: (data: Record<string, unknown>) => {
       if (!data.url && !data.entityId) return
@@ -556,28 +375,10 @@ function CanvasInner({ nodes, setNodes, onNodesChange, edges, setEdges, onEdgesC
   const existingEntityIds = new Set(nodes.map((n) => n.data?.entityId as string).filter(Boolean))
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId)
 
-  function handleNodesChange(changes: Parameters<OnNodesChange>[0]) {
-    onNodesChange(changes)
-    const typed = changes as { type: string; dragging?: boolean }[]
-    const hasMoved = typed.some((c) => c.type === 'position' && c.dragging === false)
-    // Persist deletions immediately — without this a removed node is never saved
-    // and "comes back" on the next refetch (live canvas.updated event or remount).
-    const hasRemoved = typed.some((c) => c.type === 'remove')
-    if (hasRemoved) setNodes((nds) => { saveNow(nds, edges); return nds })
-    else if (hasMoved) setNodes((nds) => { scheduleSave(nds, edges); return nds })
-  }
-  function handleEdgesChange(changes: Parameters<OnEdgesChange>[0]) {
-    onEdgesChange(changes)
-    setEdges((eds) => { scheduleSave(nodes, eds); return eds })
-  }
   function handleEdgeClick(_: React.MouseEvent, edge: RFEdge) { setSelectedEdgeId(edge.id) }
 
   function changeEdgeColor(id: string, color: string) {
-    setEdges((eds) => {
-      const next = eds.map((e) => e.id === id ? { ...e, style: { ...e.style, stroke: color } } : e)
-      scheduleSave(nodes, next)
-      return next
-    })
+    setEdges(eds=>eds.map(e=>e.id===id?{...e,style:{...e.style,stroke:color}}:e))
   }
 
   function handleAddLink(url: string, title: string) {
@@ -590,20 +391,26 @@ function CanvasInner({ nodes, setNodes, onNodesChange, edges, setEdges, onEdgesC
       {viewingFile && <FileViewer file={viewingFile} onClose={() => setViewingFile(null)} />}
       <div ref={containerRef} style={{ width: '100%', height: '100%', position: 'relative' }}>
         <ReactFlow
-          nodes={nodes} edges={edges}
-          onNodesChange={handleNodesChange} onEdgesChange={handleEdgesChange}
+          nodes={rendered} edges={edges}
+          nodesDraggable={!present} nodesConnectable={!present} elementsSelectable={!present}
+          multiSelectionKeyCode={['Control','Meta','Shift']}
+          onNodeDoubleClick={(_,node)=>{if(!present&&['event','project','task','page','decision'].includes(node.type??''))openRecord(node)}}
+          onNodesChange={changes=>{
+            const edits=changes.filter(c=>!('id' in c&&c.id.startsWith('frame:')))
+            if(edits.length&&!present)onNodesChange(edits)
+          }} onEdgesChange={changes=>{if(!present)onEdgesChange(changes)}}
           onConnect={onConnect} onEdgeClick={handleEdgeClick}
           onPaneClick={() => setSelectedEdgeId(null)}
           onMoveEnd={(_, vp) => onViewportChange(vp)}
           nodeTypes={NODE_TYPES}
-          fitView={nodes.length > 0} minZoom={0.1} maxZoom={3}
+          defaultViewport={session.viewport} fitView={nodes.length>0 && session.autoFit} fitViewOptions={{padding:.24}} minZoom={0.1} maxZoom={4}
           connectionMode={ConnectionMode.Loose}
-          deleteKeyCode="Delete" proOptions={{ hideAttribution: true }}
+          deleteKeyCode={present?null:'Delete'} proOptions={{ hideAttribution: true }}
           style={{ background: 'var(--bg-app)' }}
-          defaultEdgeOptions={{ style: { stroke: '#6366f1', strokeWidth: 2 }, animated: true }}
+          defaultEdgeOptions={{ style: { stroke: '#6366f1', strokeWidth: 2 }, animated: false }}
         >
           <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="var(--border-default)" />
-          <Controls style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border-default)', borderRadius: 8 }} />
+          {!present&&<BoardZoom remember={session.rememberView}/>}
           <MiniMap
             pannable
             zoomable
@@ -617,19 +424,19 @@ function CanvasInner({ nodes, setNodes, onNodesChange, edges, setEdges, onEdgesC
               return '#94a3b8'
             }}
           />
-          <Panel position="bottom-center">
-            <div style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border-subtle)', borderRadius: 8, padding: '5px 12px', fontSize: 11, color: 'var(--text-muted)' }}>
-              {t.canvas.hintPanel}
-            </div>
-          </Panel>
+          <BoardActions board={board} session={session} nodes={rendered} root={containerRef} open={openRecord}
+            present={present} setPresent={setPresent} ai={()=>setAi(true)}/>
         </ReactFlow>
 
+        {record&&<RecordEditor node={record} close={()=>setRecord(undefined)}/>}
+        {ai&&<BoardAI board={board} selected={live.filter(n=>n.selected).map(n=>n.id)} close={()=>setAi(false)}/>}
         {addLinkOpen && <AddLinkPanel onAdd={handleAddLink} onClose={onCloseLinkPanel} />}
         {selectedEdgeId && selectedEdge && !addLinkOpen && (
-          <EdgeColorPanel edgeId={selectedEdgeId} currentColor={(selectedEdge.style?.stroke as string) ?? '#6366f1'} onColorChange={changeEdgeColor} onClose={() => setSelectedEdgeId(null)} />
+          <EdgeColorPanel edgeId={selectedEdgeId} label={String(selectedEdge.label??'')}
+            onLabel={label=>setEdges(eds=>eds.map(e=>e.id===selectedEdgeId?{...e,label}:e))} currentColor={(selectedEdge.style?.stroke as string) ?? '#6366f1'} onColorChange={changeEdgeColor} onClose={() => setSelectedEdgeId(null)} />
         )}
         {pickerOpen && (
-          <ContentPicker onAdd={onAddNode} existingEntityIds={existingEntityIds} workspaceId={workspaceId} onClose={onClosePicker} />
+          <MaterialPicker boardId={board.id} projectId={board.projectId} add={onAddNode} used={existingEntityIds} workspaceId={workspaceId} close={onClosePicker}/>
         )}
       </div>
     </CanvasFileCtx.Provider>
@@ -639,24 +446,69 @@ function CanvasInner({ nodes, setNodes, onNodesChange, edges, setEdges, onEdgesC
 
 // ── CanvasPage ────────────────────────────────────────────────────────────────
 export function CanvasPage() {
-  const { canvasId: paramCanvasId } = useParams<{ canvasId: string }>()
-  const navigate = useNavigate()
-  const qc = useQueryClient()
-  const t = useT()
-  const { currentWorkspaceId } = useWorkspaceStore()
-  const { pending, setPending } = useCanvasStore()
+  const {canvasId}=useParams()
+  const workspace=useWorkspaceStore(s=>s.currentWorkspaceId)
+  const user=useAuthStore(s=>s.user?.id)
+  const navigate=useNavigate()
+  const t=useT()
+  const qc=useQueryClient()
+  const list=useQuery({queryKey:['canvases',workspace],queryFn:()=>canvasApi.list(workspace!),enabled:!!workspace})
+  const boards=list.data??[]
+  const pending=useCanvasStore(s=>s.pending)
+  const id=canvasId
+  const board=useQuery({queryKey:['canvas',id],queryFn:()=>canvasApi.getById(id!),enabled:!!id&&!!workspace})
+  const autoCreate=useRef(false)
+  const create=useMutation({
+    mutationFn:()=>canvasApi.create(workspace!,t.canvas.newBoard),
+    onSuccess:data=>{
+      qc.setQueryData(['canvas',data.id],data)
+      void qc.invalidateQueries({queryKey:['canvases',workspace]})
+      navigate('/canvas/'+data.id,{replace:true})
+    }
+  })
+  useEffect(()=>{
+    if(!pending||canvasId||!workspace||!list.isSuccess||autoCreate.current)return
+    const target=pending.canvasId??boards.find(c=>!c.projectId)?.id
+    if(target)navigate('/canvas/'+target,{replace:true})
+    else {autoCreate.current=true;create.mutate()}
+  },[pending,canvasId,workspace,list.isSuccess,autoCreate])
+  if(!canvasId&&!pending)return <BoardGallery key={workspace}/>
+  if(board.data&&board.data.workspaceId===workspace&&user)
+    return <Editor key={user+':'+board.data.id} canvasData={board.data} canvasList={boards} user={user}/>
+  const failed=board.isError||list.isError||create.isError||!!(board.data&&workspace&&board.data.workspaceId!==workspace)
+  return <div className="flex flex-col h-full">
+    <Header title={t.canvas.title}/>
+    <div className="m-auto text-center">
+      {failed?<div role="alert">{t.common.error} <button className="btn-ghost" onClick={()=>{create.reset();void list.refetch();if(canvasId)navigate('/canvas',{replace:true})}}>{t.canvas.title}</button></div>
+        : !workspace||list.isLoading||id?<Loader2 className="animate-spin"/>:<>
+          <Layers size={44} className="mx-auto mb-4 text-primary-400"/>
+          <p className="mb-4">{t.canvas.noBoards}</p>
+          <button disabled={create.isPending} className="btn-primary" onClick={()=>create.mutate()}>{t.canvas.createFirst}</button>
+        </>}
+    </div>
+  </div>
+}
 
-  const [activeCanvasId, setActiveCanvasId] = useState<string | null>(paramCanvasId ?? null)
-  const [nodes, setNodes, onNodesChange] = useNodesState([])
-  const [edges, setEdges, onEdgesChange] = useEdgesState([])
+function Editor({canvasData,canvasList,user}:{canvasData:Canvas;canvasList:CanvasMeta[];user:string}){
+  const navigate=useNavigate()
+  const qc=useQueryClient()
+  const t=useT()
+  const language=useLanguageStore(s=>s.language)
+  const l=(ru:string,en:string,be:string)=>language==='en'?en:language==='be'?be:ru
+  const {id:activeCanvasId,workspaceId:currentWorkspaceId}=canvasData
+  const [mode,setMode]=useState<Mode>("board")
+  const [present,setPresent]=useState(false)
+  const [session]=useState(()=>boardSession(canvasData,user,qc))
+  const {nodes,edges,name,status,canUndo,canRedo}=useSyncExternalStore(session.subscribe,session.snapshot)
+  useEffect(()=>session.accept(canvasData),[session,canvasData])
+  const {pending,setPending}=useCanvasStore()
   const [editingName, setEditingName] = useState(false)
+  const cancelRename=useRef(false)
   const [nameValue, setNameValue] = useState('')
   const [dropdownOpen, setDropdownOpen] = useState(false)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [addLinkOpen, setAddLinkOpen] = useState(false)
   const dropdownRef = useRef<HTMLDivElement>(null)
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const currentViewport = useRef<CanvasViewport>({ x: 0, y: 0, zoom: 1 })
   const nodeCounter = useRef(0)
 
   useEffect(() => {
@@ -668,183 +520,108 @@ export function CanvasPage() {
     return () => document.removeEventListener('mousedown', handler)
   }, [dropdownOpen])
 
-  const { data: canvasList = [] } = useQuery({
-    queryKey: ['canvases', currentWorkspaceId],
-    queryFn: () => canvasApi.list(currentWorkspaceId!),
-    enabled: !!currentWorkspaceId,
-  })
-
-  useEffect(() => {
-    if (paramCanvasId) setActiveCanvasId(paramCanvasId)
-    else if (canvasList.length > 0 && !activeCanvasId) {
-      setActiveCanvasId(canvasList[0].id)
-      navigate(`/canvas/${canvasList[0].id}`, { replace: true })
-    }
-  }, [paramCanvasId, canvasList]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const { data: canvasData, isLoading } = useQuery({
-    queryKey: ['canvas', activeCanvasId],
-    queryFn: () => canvasApi.getById(activeCanvasId!),
-    enabled: !!activeCanvasId,
-  })
-
-  const loadedIdRef = useRef<string | null>(null)
-  useEffect(() => {
-    if (!canvasData) return
-    const isSwitch = loadedIdRef.current !== canvasData.id
-    // On a same-canvas refetch, only skip the reload while a debounced save is
-    // still pending (an unsaved node move) — otherwise always apply, so live
-    // external changes (e.g. project-delete pruning dangling nodes) show up.
-    if (!isSwitch && pendingSaveRef.current) return
-    loadedIdRef.current = canvasData.id
-    setNodes((canvasData.nodes as RFNode[]) ?? [])
-    setEdges((canvasData.edges as RFEdge[]) ?? [])
-    setNameValue(canvasData.name)
-    if (canvasData.viewport) currentViewport.current = canvasData.viewport
-  }, [canvasData]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    if (!pending || !activeCanvasId) return
-    const id = `node-${Date.now()}-${++nodeCounter.current}`
-    const vp = currentViewport.current
-    const x = (-vp.x + 300 + nodeCounter.current * 30) / vp.zoom
-    const y = (-vp.y + 200 + nodeCounter.current * 30) / vp.zoom
-    const newNode: RFNode = { id, type: pending.node.type as string, position: { x, y }, data: pending.node.data as Record<string, unknown> }
-    setNodes((nds) => { const next = [...nds, newNode]; scheduleSave(next, edges); return next })
+  useEffect(()=>{
+    if(!pending||pending!==useCanvasStore.getState().pending)return
+    if(pending.canvasId&&pending.canvasId!==activeCanvasId)return
     setPending(null)
-  }, [pending, activeCanvasId]) // eslint-disable-line react-hooks/exhaustive-deps
+    const entityId=(pending.node.data as {entityId?:string})?.entityId
+    if(entityId&&session.snapshot().nodes.some(n=>n.data.entityId===entityId))return
+    addNodeToCanvas(pending.node as Omit<RFNode,'id'|'position'>)
+  },[pending,session])
 
-  const saveMutation = useMutation({
-    mutationFn: (data: { nodes: RFNode[]; edges: RFEdge[]; viewport: CanvasViewport }) =>
-      canvasApi.update(activeCanvasId!, { nodes: data.nodes as CanvasNode[], edges: data.edges as CanvasEdge[], viewport: data.viewport }),
-    onSuccess: (data) => {
-      // Keep the per-board cache in sync with what was just persisted, so
-      // switching boards and back doesn't restore a stale pre-edit snapshot.
-      qc.setQueryData(['canvas', data.id], data)
-      qc.invalidateQueries({ queryKey: ['canvases', currentWorkspaceId] })
-    },
-    onError: (err: unknown) => {
-      // Surface save failures (e.g. 403) — otherwise a rejected save silently
-      // drops the edit and deleted nodes reappear on the next reload.
-      const msg = err instanceof Error ? err.message : 'save failed'
-      toast.error(`${t.canvas.saving}: ${msg}`)
-    },
-  })
-
-  // Latest state refs so the unmount flush saves the current board, not a stale closure.
-  const pendingSaveRef = useRef<{ nodes: RFNode[]; edges: RFEdge[] } | null>(null)
-  const activeCanvasIdRef = useRef(activeCanvasId)
-  useEffect(() => { activeCanvasIdRef.current = activeCanvasId }, [activeCanvasId])
-
-  function scheduleSave(nds: RFNode[], eds: RFEdge[]) {
-    if (!activeCanvasId) return
-    pendingSaveRef.current = { nodes: nds, edges: eds }
-    if (saveTimer.current) clearTimeout(saveTimer.current)
-    saveTimer.current = setTimeout(() => {
-      saveMutation.mutate({ nodes: nds, edges: eds, viewport: currentViewport.current })
-      pendingSaveRef.current = null
-    }, 1500)
-  }
-
-  // Persist immediately (no debounce) — used for deletions so the change can't
-  // be reverted by a refetch landing inside the debounce window.
-  function saveNow(nds: RFNode[], eds: RFEdge[]) {
-    if (!activeCanvasId) return
-    if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null }
-    pendingSaveRef.current = null
-    saveMutation.mutate({ nodes: nds, edges: eds, viewport: currentViewport.current })
-  }
-
-  // Flush any pending save when leaving the page so edits (e.g. deletions)
-  // aren't lost — otherwise the board reloads the old DB state on return and
-  // deleted nodes "come back".
-  useEffect(() => {
-    return () => {
-      if (saveTimer.current) clearTimeout(saveTimer.current)
-      const id = activeCanvasIdRef.current
-      const pending = pendingSaveRef.current
-      if (id && pending) {
-        canvasApi.update(id, {
-          nodes: pending.nodes as CanvasNode[],
-          edges: pending.edges as CanvasEdge[],
-          viewport: currentViewport.current,
-        }).then((data) => qc.setQueryData(['canvas', id], data)).catch(() => {})
-        pendingSaveRef.current = null
+  useEffect(()=>{
+    function keys(e:KeyboardEvent){
+      if(mode!=='board'||!(e.ctrlKey||e.metaKey)||e.altKey||e.defaultPrevented)return
+      if((e.target as Element)?.closest?.('input, textarea, select, [contenteditable=true]'))return
+      if(e.code==='KeyZ'||e.code==='KeyY'){
+        e.preventDefault()
+        session.travel(e.shiftKey||e.code==='KeyY')
       }
     }
-  }, [])
+    window.addEventListener('keydown',keys)
+    return ()=>window.removeEventListener('keydown',keys)
+  },[session,mode])
 
   const canvasContainerRef = useRef<HTMLDivElement>(null)
 
   function addNodeToCanvas(nodeTemplate: Omit<RFNode, 'id' | 'position'>) {
     if (!activeCanvasId) return
     const id = `node-${Date.now()}-${++nodeCounter.current}`
-    const vp = currentViewport.current
+    const vp = session.viewport
     const rect = canvasContainerRef.current?.getBoundingClientRect()
     const cw = rect ? rect.width : 800
     const ch = rect ? rect.height : 600
-    const jitter = (nodeCounter.current % 5 - 2) * 30
-    const x = (-vp.x + cw / 2 + jitter) / vp.zoom
-    const y = (-vp.y + ch / 2 + jitter) / vp.zoom
+    const startX=(-vp.x+cw/2)/vp.zoom-100
+    const startY=(-vp.y+ch/2)/vp.zoom-65
+    let x=startX,y=startY
+    const occupied=session.snapshot().nodes
+    const width=Number(nodeTemplate.style?.width)||230
+    const height=Number(nodeTemplate.style?.height)||150
+    const free=()=>!occupied.some(n=>x<n.position.x+(n.width||230)+28&&x+width+28>n.position.x&&
+      y<n.position.y+(n.height||155)+28&&y+height+28>n.position.y)
+    for(let i=0;i<500&&!free();i++){
+      const ring=Math.ceil((Math.sqrt(i+2)-1)/2)
+      const offset=i+1-(2*ring-1)**2
+      const side=Math.floor(offset/(2*ring))
+      const step=offset%(2*ring)-ring
+      x=startX+[ring,-step,-ring,step][side]*(width+54)
+      y=startY+[step,ring,-step,-ring][side]*(height+66)
+    }
     const newNode: RFNode = { id, type: nodeTemplate.type, position: { x, y }, data: nodeTemplate.data, ...(nodeTemplate.style ? { style: nodeTemplate.style } : {}) }
-    setNodes((nds) => { const next = [...nds, newNode]; scheduleSave(next, edges); return next })
+    session.add(newNode)
   }
 
   const createCanvas = useMutation({
-    mutationFn: () => canvasApi.create(currentWorkspaceId!, t.canvas.newBoard),
+    mutationFn: () => canvasApi.create(currentWorkspaceId!,t.canvas.newBoard,{projectId:canvasData.projectId}),
     onSuccess: (canvas) => {
+      qc.setQueryData(['canvas',canvas.id],canvas)
       qc.invalidateQueries({ queryKey: ['canvases', currentWorkspaceId] })
-      setActiveCanvasId(canvas.id); navigate(`/canvas/${canvas.id}`, { replace: true }); setDropdownOpen(false)
+      navigate(`/canvas/${canvas.id}`, { replace: true }); setDropdownOpen(false)
     },
   })
 
-  const deleteCanvas = useMutation({
-    mutationFn: (id: string) => canvasApi.delete(id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['canvases', currentWorkspaceId] })
-      const next = canvasList.find((c) => c.id !== activeCanvasId)
-      if (next) { setActiveCanvasId(next.id); navigate(`/canvas/${next.id}`, { replace: true }) }
-      else { setActiveCanvasId(null); navigate('/canvas', { replace: true }) }
-    },
+  const deleteCanvas=useMutation({
+    mutationFn:(id:string)=>canvasApi.delete(id),
+    onSuccess:()=>{
+      session.discard()
+      const rest=canvasList.filter(c=>c.id!==activeCanvasId)
+      qc.setQueryData(['canvases',currentWorkspaceId],rest)
+      navigate(rest.length?'/canvas/'+rest[0].id:'/canvas',{replace:true})
+      void qc.invalidateQueries({queryKey:['canvases',currentWorkspaceId]})
+    }
   })
-
-  const renameCanvas = useMutation({
-    mutationFn: (name: string) => canvasApi.update(activeCanvasId!, { name }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['canvases', currentWorkspaceId] })
-      qc.invalidateQueries({ queryKey: ['canvas', activeCanvasId] })
-    },
+  const copy=useMutation({
+    mutationFn:()=>canvasApi.create(currentWorkspaceId,name+' (2)',{...session.payload(),projectId:canvasData.projectId}),
+    onSuccess:data=>{
+      session.discard()
+      qc.setQueryData(['canvas',data.id],data)
+      void qc.invalidateQueries({queryKey:['canvases',currentWorkspaceId]})
+      void qc.invalidateQueries({queryKey:['canvas',activeCanvasId]})
+      navigate('/canvas/'+data.id,{replace:true})
+    }
   })
-
-  function commitRename() {
-    const trimmed = nameValue.trim()
-    if (trimmed && trimmed !== canvasData?.name) renameCanvas.mutate(trimmed)
+  function commitRename(){
+    if(!cancelRename.current&&nameValue.trim())session.rename(nameValue.trim())
     setEditingName(false)
   }
-
-  const onConnect = useCallback((params: Connection) => {
-    setEdges((eds) => {
-      const next = addEdge({ ...params, animated: true, style: { stroke: '#6366f1', strokeWidth: 2 } }, eds)
-      scheduleSave(nodes, next)
-      return next
-    })
-  }, [nodes]) // eslint-disable-line react-hooks/exhaustive-deps
+  const onConnect=(params:Connection)=>session.setEdges(eds=>addEdge({...params,animated:false,style:{stroke:'#6366f1',strokeWidth:2}},eds))
 
   const titleEl = editingName ? (
     <div className="flex items-center gap-1.5">
       <input autoFocus value={nameValue} onChange={(e) => setNameValue(e.target.value)}
-        onKeyDown={(e) => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') setEditingName(false) }}
+        onKeyDown={(e) => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') {cancelRename.current=true;setEditingName(false)} }}
         onBlur={commitRename}
         className="bg-surface-800 border border-primary-500 rounded px-2 py-0.5 text-base font-semibold text-slate-100 focus:outline-none w-48" />
       <button onClick={commitRename} className="p-1 text-primary-400"><Check size={14} /></button>
-      <button onClick={() => setEditingName(false)} className="p-1 text-slate-500"><X size={14} /></button>
+      <button onMouseDown={e=>e.preventDefault()} onClick={() => setEditingName(false)} className="p-1 text-slate-500"><X size={14} /></button>
     </div>
   ) : (
     <div className="flex items-center gap-2">
+      <button className="btn-ghost p-1" title={t.canvas.title} onClick={()=>navigate('/canvas')}><LayoutGrid size={16}/></button>
       <div className="relative" ref={dropdownRef}>
         <button onClick={() => setDropdownOpen((v) => !v)} className="flex items-center gap-1.5 text-base font-semibold btn-ghost">
           <Layers size={14} className="text-primary-400" />
-          <span>{canvasData?.name ?? t.canvas.title}</span>
+          <span>{name}</span>
           {canvasList.length > 1 && (
             <span style={{ fontSize: 10, fontWeight: 700, background: 'var(--bg-elevated)', border: '1px solid var(--border-default)', color: 'var(--text-muted)', borderRadius: 10, padding: '0 5px', lineHeight: '16px', minWidth: 18, textAlign: 'center' }}>
               {canvasList.length}
@@ -855,7 +632,7 @@ export function CanvasPage() {
         {dropdownOpen && (
           <div className="absolute left-0 top-full mt-1 z-30 rounded-xl shadow-2xl py-1 min-w-[200px] border" style={{ background: 'var(--bg-surface)', borderColor: 'var(--border-default)' }}>
             {canvasList.map((c) => (
-              <button key={c.id} onClick={() => { setActiveCanvasId(c.id); navigate(`/canvas/${c.id}`, { replace: true }); setDropdownOpen(false) }}
+              <button key={c.id} onClick={() => { navigate(`/canvas/${c.id}`, { replace: true }); setDropdownOpen(false) }}
                 className={cn('w-full text-left px-3 py-2 text-sm hover:bg-black/5 transition-colors flex items-center gap-2', c.id === activeCanvasId && 'text-primary-400 bg-primary-500/10')}>
                 <Layers size={12} /><span className="truncate flex-1">{c.name}</span>
               </button>
@@ -869,90 +646,81 @@ export function CanvasPage() {
           </div>
         )}
       </div>
+      {canvasData.projectId&&<button title={t.sidebar.projects} className="btn-ghost p-1" onClick={()=>navigate('/projects/'+canvasData.projectId+'?item=ideas')}><FolderKanban size={14}/></button>}
       {canvasData && (
-        <button onClick={() => { setNameValue(canvasData.name); setEditingName(true) }} className="p-1 text-slate-500 hover:text-slate-300" title={t.canvas.renameBoard}>
+        <button onClick={() => { cancelRename.current=false;setNameValue(name); setEditingName(true) }} className="p-1 text-slate-500 hover:text-slate-300" title={t.canvas.renameBoard}>
           <Pencil size={11} />
         </button>
       )}
     </div>
   )
 
-  if (!isLoading && canvasList.length === 0) {
-    return (
-      <div className="flex flex-col h-full">
-        <Header title={<span className="flex items-center gap-2"><Layers size={16} className="text-primary-400" />{t.canvas.title}</span>} />
-        <div className="flex-1 flex items-center justify-center">
-          <div className="text-center">
-            <Layers size={48} className="mx-auto text-slate-700 mb-4" />
-            <p className="text-slate-500 text-sm mb-4">{t.canvas.noBoards}</p>
-            <button onClick={() => createCanvas.mutate()} disabled={createCanvas.isPending} className="btn-primary">
-              {createCanvas.isPending ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
-              {t.canvas.createFirst}
-            </button>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
+  const undo=l('Отменить','Undo','Адмяніць')
+  const redo=l('Повторить','Redo','Паўтарыць')
+  const failed=status==='error'||status==='conflict'
+  const savingLabel=status==='saved'?l('Сохранено','Saved','Захавана'):failed?l('Не сохранено','Unsaved','Не захавана'):t.canvas.saving
   return (
-    <div className="flex flex-col h-full">
+    <div className="canvas-editor flex flex-col h-full" data-present={present}>
       <Header
         title={titleEl}
-        actions={
-          <div className="flex items-center gap-2">
-            <button onClick={() => { setPickerOpen((v) => !v); setAddLinkOpen(false) }} className={cn('btn-ghost text-xs', pickerOpen && 'text-primary-400 bg-primary-500/10')}>
-              <FolderKanban size={13} /> {t.canvas.addContent}
+        actions={mode!=="board"?null:
+          <div className="board-tools flex items-center gap-2">
+            <button className="btn-ghost" aria-label={undo} title={undo+' (Ctrl+Z)'} disabled={!canUndo} onClick={()=>session.travel()}><Undo2 size={15}/></button>
+            <button className="btn-ghost" aria-label={redo} title={redo+' (Ctrl+Shift+Z)'} disabled={!canRedo} onClick={()=>session.travel(true)}><Redo2 size={15}/></button>
+            <button title={t.canvas.addContent} aria-label={t.canvas.addContent} onClick={() => { setPickerOpen((v) => !v); setAddLinkOpen(false) }} className={cn('btn-ghost text-xs', pickerOpen && 'text-primary-400 bg-primary-500/10')}>
+              <FolderKanban size={13} /> <span>{t.canvas.addContent}</span>
             </button>
-            <button onClick={() => activeCanvasId && addNodeToCanvas({ type: 'note', data: { preview: '', color: ['#fef08a', '#bbf7d0', '#bae6fd', '#fecaca', '#e9d5ff'][Math.floor(Math.random() * 5)] }, style: { width: 180, height: 150 } })} className="btn-ghost text-xs">
-              <StickyNote size={13} /> {t.canvas.addNote}
+            <button title={t.canvas.addNote} aria-label={t.canvas.addNote} onClick={() => activeCanvasId && addNodeToCanvas({ type: 'note', data: { preview: '', color: ['#fef08a', '#bbf7d0', '#bae6fd', '#fecaca', '#e9d5ff'][Math.floor(Math.random() * 5)] }, style: { width: 180, height: 150 } })} className="btn-ghost text-xs">
+              <StickyNote size={13} /> <span>{t.canvas.addNote}</span>
             </button>
-            <button onClick={() => activeCanvasId && addNodeToCanvas({ type: 'text', data: { text: '' } })} className="btn-ghost text-xs">
-              <Type size={13} /> {t.canvas.addText}
+            <button title={t.canvas.addText} aria-label={t.canvas.addText} onClick={() => activeCanvasId && addNodeToCanvas({ type: 'text', data: { text: '' } })} className="btn-ghost text-xs">
+              <Type size={13} /> <span>{t.canvas.addText}</span>
             </button>
-            <button onClick={() => { setAddLinkOpen((v) => !v); setPickerOpen(false) }} className={cn('btn-ghost text-xs', addLinkOpen && 'text-primary-400 bg-primary-500/10')}>
-              <Link2 size={13} /> {t.canvas.addLink}
+            <button title={t.canvas.addLink} aria-label={t.canvas.addLink} onClick={() => { setAddLinkOpen((v) => !v); setPickerOpen(false) }} className={cn('btn-ghost text-xs', addLinkOpen && 'text-primary-400 bg-primary-500/10')}>
+              <Link2 size={13} /> <span>{t.canvas.addLink}</span>
             </button>
             {activeCanvasId && (
-              <button onClick={() => { if (confirm(t.canvas.deleteConfirm)) deleteCanvas.mutate(activeCanvasId) }} disabled={deleteCanvas.isPending}
+              <button onClick={() => { if (confirm(t.canvas.deleteConfirm)) deleteCanvas.mutate(activeCanvasId) }} title={l('Удалить доску','Delete board','Выдаліць дошку')} disabled={deleteCanvas.isPending||status!=='saved'}
                 className="btn-ghost text-xs text-red-500 hover:text-red-400 hover:bg-red-950/30">
                 {deleteCanvas.isPending ? <Loader2 size={13} className="animate-spin" /> : <Trash2 size={13} />}
               </button>
             )}
-            {saveMutation.isPending && (
-              <span className="text-xs text-slate-500 flex items-center gap-1"><Loader2 size={11} className="animate-spin" /> {t.canvas.saving}</span>
-            )}
+            <span className="board-status" role="status" aria-label={savingLabel} title={savingLabel}>
+              {status==='saved'?<Check size={14}/>:failed?<X size={14}/>:<Loader2 className="animate-spin" size={14}/>}
+            </span>
           </div>
         }
       />
-      <div ref={canvasContainerRef} className="flex-1 relative overflow-hidden">
-        {isLoading ? (
-          <div className="flex items-center justify-center h-full"><Loader2 size={24} className="animate-spin text-primary-500" /></div>
-        ) : activeCanvasId ? (
+      {(deleteCanvas.isError||createCanvas.isError)&&<div role="alert" className="board-warning">{t.common.error}</div>}
+      {failed&&<div role="alert" className="board-warning">
+        {status==='conflict'?l('Доска изменилась в другом окне. Ваши правки не записаны.','Board changed elsewhere. Your edits are unsaved.','Дошка змянілася ў іншым акне. Змены не захаваны.'):l('Изменения не сохранены','Unsaved changes','Змены не захаваны')}
+        {status==='error'&&<button className="btn-ghost" onClick={()=>void session.flush()}>{redo}</button>}
+        <button className="btn-primary" disabled={copy.isPending} onClick={()=>copy.mutate()}>{l('Сохранить копию','Save a copy','Захаваць копію')}</button>
+        {copy.isError&&t.common.error}
+      </div>}
+      {!present&&<SpaceModes mode={mode} change={setMode}/>}
+      {mode!=='board'?<SpaceMap workspace={currentWorkspaceId} project={canvasData.projectId??undefined}
+        board={{id:activeCanvasId,nodes,edges}}
+        connect={(source,target)=>onConnect({source,target,sourceHandle:null,targetHandle:null})} reveal={id=>{
+          const n=nodes.find(n=>n.id===id)
+          if(!n)return
+          const bounds=document.querySelector('.space-scene')?.getBoundingClientRect()
+          if(bounds)session.rememberView({x:bounds.width/2-n.position.x-(n.width??200)/2,y:bounds.height/2-n.position.y-(n.height??120)/2,zoom:1})
+          session.changeNodes(nodes.map(item=>({type:'select',id:item.id,selected:item.id===id})))
+          setMode('board')
+        }}/>:<div ref={canvasContainerRef} className="flex-1 relative overflow-hidden">
           <ReactFlowProvider>
             <CanvasInner
-              nodes={nodes} setNodes={setNodes} onNodesChange={onNodesChange}
-              edges={edges} setEdges={setEdges} onEdgesChange={onEdgesChange}
-              onConnect={onConnect} scheduleSave={scheduleSave} saveNow={saveNow}
+              nodes={nodes} onNodesChange={session.changeNodes}
+              edges={edges} setEdges={session.setEdges} onEdgesChange={session.changeEdges}
+              onConnect={onConnect} session={session} board={canvasData} present={present} setPresent={setPresent}
               pickerOpen={pickerOpen} workspaceId={currentWorkspaceId!}
               onAddNode={addNodeToCanvas} onClosePicker={() => setPickerOpen(false)}
               addLinkOpen={addLinkOpen} onCloseLinkPanel={() => setAddLinkOpen(false)}
-              onViewportChange={(vp) => { currentViewport.current = vp }}
+              onViewportChange={(vp) => { if(!present)session.rememberView(vp) }}
             />
           </ReactFlowProvider>
-        ) : (
-          <div className="flex items-center justify-center h-full">
-            <div className="text-center">
-              <Layers size={48} className="mx-auto text-slate-700 mb-4" />
-              <p className="text-slate-500 text-sm mb-4">{t.canvas.noBoards}</p>
-              <button onClick={() => createCanvas.mutate()} disabled={createCanvas.isPending} className="btn-primary">
-                {createCanvas.isPending ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
-                {t.canvas.createFirst}
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+      </div>}
     </div>
   )
 }

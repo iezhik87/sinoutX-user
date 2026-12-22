@@ -27,11 +27,11 @@ export function ModelFilterControls({ value, onChange }: { value: ModelFilters; 
         {BENCHMARK_TASKS.map((task) => <option key={task} value={task}>{c.benchmarkTasks[task]}</option>)}
       </select></label>
       <label className="text-xs text-slate-400">{c.benchmarkData}<select aria-label={c.benchmarkData} className={input} value={value.benchmarkPresence} onChange={(e) => onChange({ ...value, benchmarkPresence: e.target.value as ModelFilters['benchmarkPresence'] })}>
-        <option value="any">{c.benchmarkAny}</option><option value="scored">{c.benchmarkScored}</option><option value="unscored">{c.benchmarkUnscored}</option>
+        <option value="any">{c.benchmarkAny}</option><option value="scored">{c.benchmarkScored}</option><option value="competitive">{c.competitive}</option><option value="unscored">{c.benchmarkUnscored}</option>
       </select></label>
       <label className="text-xs text-slate-400">{c.minScore}<input type="number" min="0" max="100" step="any" className={input} value={value.minScore} onChange={(e) => onChange({ ...value, minScore: e.target.value })} placeholder="—" /></label>
     </div>
-    <p className="text-[11px] text-slate-500">{c.benchmarkHint}</p>
+    <p className="text-[11px] text-slate-500">{value.benchmarkPresence==='competitive'?c.competitiveHint:c.benchmarkHint}</p>
     <button type="button" onClick={() => onChange(emptyModelFilters())} className="text-xs text-slate-400 hover:text-slate-200">{c.resetFilters}</button>
   </fieldset>
 }

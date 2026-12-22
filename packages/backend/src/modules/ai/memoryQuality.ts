@@ -14,7 +14,7 @@ function attribute(label: string) {
 
 export function memoryIssues(rows: Entry[], now = Date.now()) {
   const groups = new Map<string, Map<string, string[]>>()
-  const issues = new Map<string, { issue: Issue; group: string }>()
+  const issues = new Map<string, { issue: Issue; group: string; stale?: boolean }>()
   for (const row of rows) {
     const d = row.data as Record<string, unknown>
     if (!d || d._superseded || String(d.topic).startsWith('code:')) continue
@@ -35,13 +35,13 @@ export function memoryIssues(rows: Entry[], now = Date.now()) {
     values.set(value, ids)
     groups.set(group, values)
     if (!['yes','true'].includes(String(d.pinned)) && now - row.updatedAt.getTime() >= 180 * 86400000) {
-      issues.set(row.id, { issue: 'old', group: '' })
+      issues.set(row.id, { issue: 'old', group: '', stale: true })
     }
   }
   for (const [group, values] of groups) {
     const issue = values.size > 1 ? 'conflict' : 'duplicate'
     for (const ids of values.values()) {
-      if (values.size > 1 || ids.length > 1) for (const id of ids) issues.set(id, { issue, group })
+      if (values.size > 1 || ids.length > 1) for (const id of ids) issues.set(id, { issue, group, stale: issues.get(id)?.stale })
     }
   }
   return issues

@@ -48,7 +48,7 @@ export function rankMemories<T extends Candidate>(rows: T[], query: string, vect
     const matches = matchTerms(keywords,words)
     matches.forEach((v,i) => { if (v) counts[i]++ })
     const name = row.collectionId === options.entityId && typeof d.name === 'string' ? d.name.trim().slice(0,120) : ''
-    return [{row,d,words,matches,name,score:0,via:''}]
+    return [{row,d,words,matches,name,linkName:'',score:0,via:''}]
   })
   const weights = counts.map(n => 1 + Math.min(2,Math.log((docs.length+1)/(n+1))))
   const queryWords = tokens(query)
@@ -74,8 +74,23 @@ export function rankMemories<T extends Candidate>(rows: T[], query: string, vect
     b.score-a.score || b.row.updatedAt.getTime()-a.row.updatedAt.getTime() || a.row.id.localeCompare(b.row.id)
   // Only one hop through a matching entity card. Never expand arbitrary
   // "name" fields from unrelated modules or recursively walk a contact list.
-  const names = docs.filter(d => d.name.length >= 3 && d.score > 0 && terms(d.name).length)
-    .sort(order).slice(0,3).map(d => d.name)
+  // Keep ambiguous cards searchable, but don't use them as bridges to
+  // personal facts or project decisions. Even a non-matching namesake counts.
+  const cards = docs.filter(d => d.name)
+  const nameCounts = new Map<string,number>()
+  for (const card of cards) {
+    const key = tokens(card.name).join(' ')
+    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1)
+  }
+  const matchedCards = cards.filter(d => d.score > 0 && d.name.length >= 3 && terms(d.name).length)
+  const shared = keywords.map((_,i) => matchedCards.filter(d => d.matches[i]).length > 1)
+  for (const card of matchedCards) {
+    if (nameCounts.get(tokens(card.name).join(' ')) !== 1) continue
+    if (matchedCards.length > 1 && !mentions(queryWords,card.name) &&
+        !card.matches.some((m,i) => m && !shared[i])) continue
+    card.linkName = card.name
+  }
+  const names = matchedCards.filter(d => d.linkName).sort(order).slice(0,3).map(d => d.linkName)
   if (names.length) for (const doc of docs) {
     if (doc.name) continue
     const name = names.find(n => mentions(doc.words,n))

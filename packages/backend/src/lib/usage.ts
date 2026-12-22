@@ -91,6 +91,7 @@ function reportedCost(usage: TokenUsage, managed: boolean): UsageCost | null {
 }
 
 export interface UsageOrigin {
+  jobId?: string
   budgetReservationId?: string
   workspaceId?: string
   userId?: string
@@ -149,6 +150,7 @@ export async function recordUsage(prisma: PrismaClient, origin: UsageOrigin, usa
           outputTokens: usage.outputTokens,
           calls: usage.calls,
           managed,
+          jobId: origin.jobId,
           source: origin.source ?? 'chat',
           costMicroUsd: cost?.costMicroUsd ?? 0,
           chargedMicroUsd: cost?.chargedMicroUsd ?? 0,

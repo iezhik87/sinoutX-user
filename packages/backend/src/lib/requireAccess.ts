@@ -77,9 +77,10 @@ export async function getProjectAccess(
   prisma: PrismaClient,
   projectId: string,
   userId: string,
+  scope?: readonly string[] | null,
 ): Promise<ProjectAccessLevel> {
-  const project = await prisma.project.findUnique({ where: { id: projectId }, select: { workspaceId: true } })
-  if (!project) return 'none'
+  const project = await prisma.project.findUnique({ where: { id: projectId, trashedAt:null }, select: { workspaceId: true } })
+  if (!project || (scope?.length && !scope.includes(project.workspaceId))) return 'none'
   const wm = await prisma.workspaceMember.findUnique({
     where: { workspaceId_userId: { workspaceId: project.workspaceId, userId } },
     select: { role: true },
@@ -107,7 +108,7 @@ export async function denyIfNoProjectAccess(
 ): Promise<boolean> {
   const scope = reply.request.authWorkspaceScope
   if (scope && scope.length) {
-    const project = await prisma.project.findUnique({ where: { id: projectId }, select: { workspaceId: true } })
+    const project = await prisma.project.findUnique({ where: { id: projectId, trashedAt:null }, select: { workspaceId: true } })
     if (project && !scope.includes(project.workspaceId)) {
       reply.status(403).send({ statusCode: 403, error: 'Forbidden', message: 'API key is not scoped to this project' })
       return true
@@ -130,6 +131,6 @@ export async function getProjectWorkspaceId(
   prisma: PrismaClient,
   projectId: string,
 ): Promise<string | null> {
-  const p = await prisma.project.findUnique({ where: { id: projectId }, select: { workspaceId: true } })
+  const p = await prisma.project.findUnique({ where: { id: projectId, trashedAt:null }, select: { workspaceId: true } })
   return p?.workspaceId ?? null
 }

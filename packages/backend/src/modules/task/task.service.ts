@@ -1,9 +1,15 @@
+import { planTaskRules } from './task-rules.js'
 import { PrismaClient, Prisma } from '@prisma/client'
 import { CreateTaskInput, UpdateTaskInput, ListTasksQuery } from './task.schema.js'
 import { NotificationService } from '../notification/notification.service.js'
 import { CLOSED_TASK_STATUSES, shiftReminders, occurrenceAt, taskTimeZone } from '../../lib/planning.js'
 import { publish } from '../../lib/redis.js'
-import { advanceRecurringTask } from '../../lib/planning-recurring.js'
+import { randomUUID } from 'node:crypto'
+import { advanceRecurringTask, findOpenOccurrence } from '../../lib/planning-recurring.js'
+
+function duplicateOccurrence(): never {
+  throw Object.assign(new Error('На этот срок уже есть такая повторяющаяся задача'), { statusCode: 409 })
+}
 
 const taskInclude = {
   tags: { include: { tag: true } },
@@ -25,7 +31,7 @@ export class TaskService {
     const where: Prisma.TaskWhereInput = { isDeleted: false }
 
     if (query.projectId) where.projectId = query.projectId
-    where.project = { AND: [projectAccess, ...(query.workspaceId ? [{ workspaceId: query.workspaceId }] : [])] }
+    where.project = { trashedAt:null,AND: [projectAccess, ...(query.workspaceId ? [{ workspaceId: query.workspaceId }] : [])] }
     if (query.boardId) where.boardId = query.boardId
     if (query.boardColumnId !== undefined) where.boardColumnId = query.boardColumnId
     if (query.status) where.status = query.status
@@ -63,7 +69,7 @@ export class TaskService {
     })
   }
 
-  async create(data: CreateTaskInput) {
+  async create(data: CreateTaskInput, automationActor?:string) {
     const { tagIds, ...rest } = data
     if (data.startDate && data.dueDate && new Date(data.startDate) > new Date(data.dueDate)) throw Object.assign(new Error('Deadline precedes start'), { statusCode: 400 })
     if (data.isRecurring && (!data.recurrenceRule || !data.dueDate)) throw Object.assign(new Error('Recurring tasks require a deadline and rule'), { statusCode: 400 })
@@ -78,10 +84,10 @@ export class TaskService {
       select: { position: true },
     })
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const task = await this.prisma.task.create({
+    const create = (tx: Prisma.TransactionClient) => tx.task.create({
       data: {
         ...rest,
+        recurrenceSeriesId: rest.isRecurring ? randomUUID() : null,
         dueDate: rest.dueDate ? new Date(rest.dueDate) : null,
         startDate: rest.startDate ? new Date(rest.startDate) : null,
         reminderAt: rest.reminderAt.map((d) => new Date(d)),
@@ -92,6 +98,20 @@ export class TaskService {
           : undefined,
       } as any, // eslint-disable-line
       include: taskInclude,
+    })
+
+    const task = await this.prisma.$transaction(async tx => {
+      const rules=automationActor?await planTaskRules(tx,rest.projectId,automationActor,null,rest):undefined
+      if(rules?.changes.dueDate&&rest.startDate&&new Date(rest.startDate)>new Date(rules.changes.dueDate))
+        delete rules.changes.dueDate
+      if(rules)Object.assign(rest,rules.changes)
+      if(rest.isRecurring && rest.dueDate && !CLOSED_TASK_STATUSES.includes(rest.status)
+        && await findOpenOccurrence(tx, { ...rest, dueDate: new Date(rest.dueDate) })) duplicateOccurrence()
+      const created=await create(tx)
+      if(!rules)return created
+      await rules.record(created)
+      if(rest.status==='DONE'&&rest.status!==data.status)await advanceRecurringTask(tx,created.id)
+      return tx.task.findUniqueOrThrow({where:{id:created.id},include:taskInclude})
     })
 
     // Broadcast notification to workspace (fire-and-forget)
@@ -112,8 +132,8 @@ export class TaskService {
     return task
   }
 
-  async update(id: string, data: UpdateTaskInput) {
-    const { task, nextDue } = await this.applyUpdate(id, data)
+  async update(id: string, data: UpdateTaskInput, automationActor?:string) {
+    const { task, nextDue } = await this.applyUpdate(id, data, undefined, automationActor)
     return nextDue ? { ...task, nextDue } : task
   }
 
@@ -121,7 +141,7 @@ export class TaskService {
     return this.applyUpdate(id, { status: 'DONE' }, workspaceId)
   }
 
-  private async applyUpdate(id: string, data: UpdateTaskInput, completeInWorkspace?: string) {
+  private async applyUpdate(id: string, data: UpdateTaskInput, completeInWorkspace?: string, automationActor?:string) {
     const { tagIds, moveDays, moveMilliseconds, ...rest } = data
     let nextDue: Date | null = null
     let nextTaskId: string | undefined
@@ -129,12 +149,22 @@ export class TaskService {
       if (completeInWorkspace) {
         const locked = await tx.$queryRaw<{ id: string }[]>`
           SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id
-          WHERE t.id=${id} AND p.workspace_id=${completeInWorkspace} AND NOT t.is_deleted
+          WHERE t.id=${id} AND p.workspace_id=${completeInWorkspace} AND p.trashed_at IS NULL AND NOT t.is_deleted
             AND t.status NOT IN ('DONE','CANCELLED') FOR UPDATE OF t`
         if (!locked.length) throw Object.assign(new Error('Задача уже закрыта или недоступна'), { statusCode: 409 })
+      } else {
+        // Read the current schedule under the same lock as completion, before locking the project.
+        await tx.$queryRaw`SELECT id FROM tasks WHERE id = ${id} FOR UPDATE`
       }
       const old = await tx.task.findUniqueOrThrow({ where: { id } })
       if (old.isDeleted) throw Object.assign(new Error('Task not found'), { statusCode: 404 })
+      const rules=automationActor?await planTaskRules(tx,old.projectId,automationActor,old,rest):undefined
+      if(rules?.changes.dueDate){
+        const startDate=rest.startDate===undefined?old.startDate:rest.startDate
+        if(moveDays!==undefined||moveMilliseconds!==undefined||(startDate&&new Date(startDate)>new Date(rules.changes.dueDate)))
+          delete rules.changes.dueDate
+      }
+      if(rules)Object.assign(rest,rules.changes)
       const moving = moveDays !== undefined || moveMilliseconds !== undefined
       if (moving && (rest.startDate !== undefined || rest.dueDate !== undefined)) throw Object.assign(new Error('Use a move or absolute dates'), { statusCode: 400 })
       const move = (date: Date | null) => date ? new Date(occurrenceAt(date, 'daily', moveDays ?? 0, taskTimeZone(date, old.timeZone ?? 'UTC')).getTime() + (moveMilliseconds ?? 0)) : null
@@ -143,6 +173,16 @@ export class TaskService {
       if (start && due && start > due) throw Object.assign(new Error('Deadline precedes start'), { statusCode: 400 })
       const recurrenceRule = rest.recurrenceRule === undefined ? old.recurrenceRule : rest.recurrenceRule
       if ((rest.isRecurring ?? old.isRecurring) && (!recurrenceRule || !due)) throw Object.assign(new Error('Recurring tasks require a deadline and rule'), { statusCode: 400 })
+      const recurring = rest.isRecurring ?? old.isRecurring
+      const open = !CLOSED_TASK_STATUSES.includes(rest.status ?? old.status)
+      if (recurring && open && due && (moving || !old.isRecurring || CLOSED_TASK_STATUSES.includes(old.status) ||
+          ['title','dueDate','recurrenceRule','timeZone','assignee','boardId'].some(key => key in rest))) {
+        if (old.recurrenceSeriesId && !old.isRecurring && await tx.task.findFirst({ where: {
+          recurrenceSeriesId: old.recurrenceSeriesId, isRecurring: true, isDeleted: false,
+          status: { notIn: CLOSED_TASK_STATUSES }, id: { not: id },
+        }, select: { id: true } })) duplicateOccurrence()
+        if (await findOpenOccurrence(tx, { ...old, ...rest, recurrenceRule, dueDate: due }, id)) duplicateOccurrence()
+      }
       // Moving a deadline moves its reminders unless explicitly replaced.
       const shifted = due && old.dueDate && rest.reminderAt === undefined
         ? shiftReminders(old.reminderAt, due.getTime() - old.dueDate.getTime()) : undefined
@@ -156,6 +196,10 @@ export class TaskService {
         }
       }
 
+      const resetSchedule = (due??start)?.getTime() !== (old.dueDate??old.startDate)?.getTime() ||
+        (rest.recurrenceRule !== undefined && rest.recurrenceRule !== old.recurrenceRule) ||
+        (rest.timeZone !== undefined && rest.timeZone !== old.timeZone) ||
+        (rest.isRecurring !== undefined && rest.isRecurring !== old.isRecurring)
       const updated = await tx.task.update({
         where: { id },
         data: {
@@ -163,8 +207,9 @@ export class TaskService {
           dueDate: moving || rest.dueDate !== undefined ? due : undefined,
           startDate: moving || rest.startDate !== undefined ? start : undefined,
           reminderAt: rest.reminderAt?.map((d) => new Date(d)) ?? shifted,
-          recurrenceAnchorAt: rest.isRecurring === false ? null
-            : (due?.getTime() !== old.dueDate?.getTime() || (rest.recurrenceRule !== undefined && rest.recurrenceRule !== old.recurrenceRule) || (rest.isRecurring === true && !old.isRecurring)) ? due ?? start : undefined,
+          recurrenceSeriesId: recurring && !old.recurrenceSeriesId ? id : undefined,
+          recurrenceExcluded: resetSchedule ? [] : undefined,
+          recurrenceAnchorAt: rest.isRecurring === false ? null : resetSchedule ? due ?? start : undefined,
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         } as any,
         include: taskInclude,
@@ -175,9 +220,10 @@ export class TaskService {
         return previous === current ? [] : [{ taskId: id, action: key === 'dueDate' ? 'due_date_changed' : `${key}_changed`, oldValue: previous ?? null, newValue: current ?? null }]
       })
       if (activities.length) await tx.taskActivity.createMany({ data: activities })
+      await rules?.record(updated)
       if (updated.status === 'DONE') {
         const next = await advanceRecurringTask(tx, id)
-        nextTaskId = next?.id
+        nextTaskId = next?.created ? next.id : undefined
         nextDue = next?.dueDate ?? null
       }
       return tx.task.findUniqueOrThrow({ where: { id }, include: taskInclude })

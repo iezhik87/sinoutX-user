@@ -111,7 +111,7 @@ function HabitForm({ initial, onSave, onCancel }: HabitFormProps) {
         </div>
         {period !== 'forever' && (
           <div className="flex items-center gap-1.5 ml-1">
-            <span className="text-xs text-slate-500">с</span>
+            <span className="text-xs text-slate-500">{t.interfaceLabels.fromDate}</span>
             <input
               type="date"
               value={startDate}

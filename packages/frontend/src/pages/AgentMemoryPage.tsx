@@ -1,3 +1,4 @@
+import { SettingsSectionTitle } from '@/components/settings/WorkspaceSettings'
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
@@ -110,7 +111,7 @@ export function AgentMemoryPage() {
   }
   const current = kind === 'projects' ? projects : records
   return <div className="flex flex-col h-full">
-    <Header title={title}/>
+    <Header title={<SettingsSectionTitle section="memory"/>}/>
     <div className="flex-1 overflow-y-auto">
       <div className="max-w-4xl mx-auto px-4 sm:px-8 pt-8 pb-28">
         <div className="flex gap-3 items-center mb-6">

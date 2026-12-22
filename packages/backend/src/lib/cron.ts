@@ -1,3 +1,5 @@
+import {indexFileBatch} from '../modules/search/file-index.js'
+import {expireTrash} from '../modules/project/trash.js'
 import { unsuitableMemory } from '../modules/ai/memoryPolicy.js'
 import { nextOccurrence, isValidRule, type RecurrenceRule } from './planning.js'
 import { advanceRecurringTask, advanceRecurringEvent } from './planning-recurring.js'
@@ -31,7 +33,7 @@ async function processRecurringTasks(prisma: PrismaClient) {
 
   const tasks = await prisma.task.findMany({
     where: {
-      isRecurring: true,
+      project:{trashedAt:null},isRecurring: true,
       isDeleted: false,
       status: 'DONE',
       dueDate: { lte: now },
@@ -41,7 +43,7 @@ async function processRecurringTasks(prisma: PrismaClient) {
 
   for (const task of tasks) {
     const next = await prisma.$transaction(tx => advanceRecurringTask(tx, task.id, now))
-    if (next) await publish({ type: 'task.created', workspaceId: await getWorkspaceId(prisma, 'project', task.projectId), projectId: task.projectId, taskId: next.id })
+    if (next?.created) await publish({ type: 'task.created', workspaceId: await getWorkspaceId(prisma, 'project', task.projectId), projectId: task.projectId, taskId: next.id })
   }
 
   if (tasks.length > 0) {
@@ -56,7 +58,7 @@ async function processRecurringEvents(prisma: PrismaClient) {
 
   const events = await prisma.calendarEvent.findMany({
     where: {
-      isRecurring: true,
+      project:{trashedAt:null},isRecurring: true,
       startAt: { lte: now },
     },
     take: 100,
@@ -76,7 +78,7 @@ async function processRecurringBudget(prisma: PrismaClient) {
 
   const entries = await prisma.budgetEntry.findMany({
     where: {
-      isRecurring: true,
+      project:{trashedAt:null},isRecurring: true,
       date: { lte: now },
     },
     take: 100,
@@ -264,8 +266,8 @@ export async function processReminders(prisma: PrismaClient) {
     // Re-read after selection: completing a task or removing its reminder must
     // cancel a pending delivery. App notification and its claim commit together.
     const fresh = kind === 'task'
-      ? await prisma.task.findFirst({ where: { id: refId, isDeleted: false, status: { notIn: ['DONE', 'CANCELLED'] }, reminderAt: { has: remindAt } } })
-      : await prisma.calendarEvent.findFirst({ where: { id: refId, reminderAt: { has: remindAt } } })
+      ? await prisma.task.findFirst({ where: { id: refId, project:{trashedAt:null}, isDeleted: false, status: { notIn: ['DONE', 'CANCELLED'] }, reminderAt: { has: remindAt } } })
+      : await prisma.calendarEvent.findFirst({ where: { id: refId, project:{trashedAt:null}, reminderAt: { has: remindAt } } })
     if (!fresh) return false
     const projectId = fresh.projectId
     try {
@@ -420,7 +422,7 @@ async function processEmailDeadlineReminders(prisma: PrismaClient) {
     where: {
       isDeleted: false,
       status: { notIn: ['DONE', 'CANCELLED'] },
-      dueDate: { gte: in24h, lt: in25h },
+      project:{trashedAt:null},dueDate: { gte: in24h, lt: in25h },
       assignee: { not: null },
     },
     include: { project: { select: { name: true } } },
@@ -938,6 +940,10 @@ async function checkOpenRouterPriceDrift(prisma: PrismaClient) {
 }
 
 export function startCronJobs(prisma: PrismaClient) {
+  const index=()=>indexFileBatch(prisma).catch(()=>console.warn('[search] indexing interrupted'))
+  cron.schedule('* * * * *',()=>{void index()})
+  void index()
+  cron.schedule('23 * * * *',()=>expireTrash(prisma).catch(e=>console.error('[cron] trash cleanup error',e)))
   // Run every hour at :00
   cron.schedule('0 * * * *', async () => {
     console.log('[cron] Running recurring tasks check...')

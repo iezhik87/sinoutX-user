@@ -8,6 +8,7 @@ interface CollabPageEditorProps {
   pageId: string
   content: Record<string, unknown>
   editable?: boolean
+  onAccessChange: (allowed: boolean) => void
   projectId?: string
   onRequestEntityCreate?: (type: 'task' | 'note' | 'budget') => void
   insertEntity?: { id: string; label: string; type: 'task' | 'note' | 'budget' } | null
@@ -33,7 +34,7 @@ const CONNECT_TIMEOUT_MS = 4000
 
 // Real-time collaborative editor over the Hocuspocus collab-server (/collab).
 // Resilient: if the server is unreachable, degrades to the normal editor.
-export function CollabPageEditor({ pageId, onCollabUsers, content, onChange, ...editorProps }: CollabPageEditorProps) {
+export function CollabPageEditor({ pageId, onCollabUsers, content, onChange, onAccessChange, ...editorProps }: CollabPageEditorProps) {
   const token = useAuthStore((s) => s.token)
   const user = useAuthStore((s) => s.user)
   const [phase, setPhase] = useState<'connecting' | 'collab' | 'fallback'>('connecting')
@@ -53,6 +54,18 @@ export function CollabPageEditor({ pageId, onCollabUsers, content, onChange, ...
 
   useEffect(() => () => { provider.destroy(); doc.destroy() }, [provider, doc])
 
+  useEffect(() => {
+    const authenticated = () => onAccessChange(provider.authorizedScope === 'read-write')
+    const denied = () => onAccessChange(false)
+    if (provider.authorizedScope) authenticated()
+    provider.on('authenticated', authenticated)
+    provider.on('authenticationFailed', denied)
+    return () => {
+      provider.off('authenticated', authenticated)
+      provider.off('authenticationFailed', denied)
+    }
+  }, [provider, onAccessChange])
+
   // Decide collab vs fallback based on whether the provider syncs in time
   useEffect(() => {
     let settled = false
@@ -63,6 +76,18 @@ export function CollabPageEditor({ pageId, onCollabUsers, content, onChange, ...
     const timer = setTimeout(() => { if (!settled) { settled = true; setPhase('fallback') } }, CONNECT_TIMEOUT_MS)
     return () => { provider.off('synced', onSynced); clearTimeout(timer) }
   }, [provider])
+
+  // A viewer must never seed an empty Y.Doc. Show the saved page until an
+  // editor supplies the first collaborative content, then stay in live mode.
+  const [liveDoc, setLiveDoc] = useState<Y.Doc | null>(null)
+  useEffect(() => {
+    if (editorProps.editable || phase !== 'collab' || liveDoc === doc) return
+    const fragment = doc.getXmlFragment('default')
+    const check = () => { if (fragment.length) setLiveDoc(doc) }
+    fragment.observe(check)
+    check()
+    return () => fragment.unobserve(check)
+  }, [doc, editorProps.editable, phase, liveDoc])
 
   // Report presence to the parent
   useEffect(() => {
@@ -87,13 +112,12 @@ export function CollabPageEditor({ pageId, onCollabUsers, content, onChange, ...
     )
   }
 
-  if (phase === 'fallback') {
-    // Collab server unreachable — plain editor (content + autosave still work)
-    return <BlockEditor content={content} onChange={onChange} {...editorProps} />
+  if (phase === 'fallback' || (!editorProps.editable && liveDoc !== doc)) {
+    return <BlockEditor key={String(editorProps.editable)} content={content} onChange={editorProps.editable ? onChange : undefined} {...editorProps} />
   }
 
   const collabUser = { name: user?.name ?? 'Аноним', color: colorFor(user?.name ?? 'anon') }
   // Pass content too: the editor seeds an empty shared doc from it (the server
   // returns an empty doc for pages never collab-edited).
-  return <BlockEditor collab={{ doc, provider, user: collabUser }} content={content} {...editorProps} />
+  return <BlockEditor key={'live-' + editorProps.editable} collab={{ doc, provider, user: collabUser }} content={content} {...editorProps} />
 }

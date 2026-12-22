@@ -1,26 +1,30 @@
+import { FirstOwner, SetupGate } from '@/components/setup/FirstRun'
 import { BrowserRouter, Routes, Route, Navigate, useParams, useNavigate, useLocation } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { useStudioStore } from '@/stores/studioStore'
 import { Sidebar } from '@/components/layout/Sidebar'
 import { RouteErrorBoundary } from '@/components/RouteErrorBoundary'
 import { MobileNav } from '@/components/layout/MobileNav'
 import { MobileInstallBanner } from '@/components/layout/MobileInstallBanner'
 import { useIsMobile } from '@/hooks/useIsMobile'
 import { useIsCloud, useIsSolo } from '@/stores/instanceStore'
-import { CommandPalette, useCommandPalette } from '@/components/layout/CommandPalette'
+import { CommandPalette } from '@/components/layout/CommandPalette'
+import {JobCenter} from '@/components/ai/JobCenter'
 import { AiSidebar } from '@/components/ai/AiSidebar'
-import type { ProjectTemplate } from '@/api/client'
+import type { Project, ProjectTemplate } from '@/api/client'
 import { useUIStore } from '@/stores/uiStore'
 import { useAuthStore } from '@/stores/authStore'
 import { useInstanceStore } from '@/stores/instanceStore'
 import { cn } from '@/lib/utils'
 import { useQuery } from '@tanstack/react-query'
 import { projectApi } from '@/api/client'
-import { Sparkles, Timer } from 'lucide-react'
+import { Timer } from 'lucide-react'
 import { DashboardPage } from '@/pages/DashboardPage'
 import { ProjectPage } from '@/pages/ProjectPage'
 import { PageEditorPage } from '@/pages/PageEditorPage'
 import { TasksPage } from '@/pages/TasksPage'
-import { GraphPage } from '@/pages/GraphPage'
+import { BoardGallery } from '@/pages/BoardGallery'
+import { MailPage } from '@/pages/MailPage'
 import { CalendarPage } from '@/pages/CalendarPage'
 import { BudgetPage } from '@/pages/BudgetPage'
 import { NotesPage } from '@/pages/NotesPage'
@@ -30,6 +34,7 @@ import { BillingPage } from '@/pages/BillingPage'
 import { LoginPage } from '@/pages/LoginPage'
 import { TemplatesPage } from '@/pages/TemplatesPage'
 import { DrawPage } from '@/pages/DrawPage'
+import { FileManager } from '@/pages/FileManager'
 import { FilesPage } from '@/pages/FilesPage'
 import { AgentMemoryPage } from '@/pages/AgentMemoryPage'
 import { ProjectMemoryPage } from '@/pages/ProjectMemoryPage'
@@ -46,7 +51,7 @@ import { ForgotPasswordPage } from '@/pages/ForgotPasswordPage'
 import { ResetPasswordPage } from '@/pages/ResetPasswordPage'
 import { VerifyEmailPage } from '@/pages/VerifyEmailPage'
 import { HelpPage } from '@/pages/HelpPage'
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect } from 'react'
 import { useRealtimeUpdates } from '@/hooks/useRealtimeUpdates'
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts'
 import { useTaskReminders } from '@/hooks/useTaskReminders'
@@ -62,7 +67,6 @@ import { initTheme } from '@/stores/themeStore'
 import { initAccent } from '@/stores/accentStore'
 import { useLanguageStore } from '@/stores/languageStore'
 import { useBillingStore } from '@/stores/billingStore'
-import { authApi } from '@/api/auth'
 import { projectDisplayName } from '@/lib/projectName'
 
 // Init theme and accent color before render
@@ -82,6 +86,25 @@ const queryClient = new QueryClient({
     },
   },
 })
+
+// Old bookmarks and links from other tools should keep the project explorer.
+function ProjectSection({item,children}:{item:string;children:React.ReactNode}) {
+  const {projectId}=useParams()
+  const location=useLocation()
+  const {data:project,isLoading}=useQuery({queryKey:['project',projectId],
+    queryFn:()=>projectApi.getById(projectId!),enabled:!!projectId,staleTime:60000,retry:false})
+  if(isLoading)return null
+  if(!project||project.isSystem||project.isModule)return <>{children}</>
+  const search=new URLSearchParams(location.search)
+  search.set('item',item==='graph'?'ideas':item)
+  if(item==='graph')search.set('view','3d')
+  return <Navigate replace to={{pathname:'/projects/'+projectId,search:'?'+search,hash:location.hash}}/>
+}
+
+function ProjectMapRedirect(){
+  const {projectId}=useParams()
+  return <ProjectSection item="graph"><BoardGallery projectId={projectId} start3d/></ProjectSection>
+}
 
 function ProjectSourcesPage() {
   const { projectId } = useParams<{ projectId: string }>()
@@ -104,6 +127,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 }
 
 function useAiContext() {
+  const focus=useStudioStore(s=>s.focus)
   const { currentWorkspaceId, currentProjectId } = useWorkspaceStore()
 
   const { data: project } = useQuery({
@@ -118,6 +142,9 @@ function useAiContext() {
   return {
     workspaceId: currentWorkspaceId ?? undefined,
     projectId: currentProjectId ?? undefined,
+    ...(focus && focus.projectId===currentProjectId ? (focus.key.startsWith('f-')
+      ? {attachmentId:focus.key.slice(2),attachmentName:focus.title}
+      : {pageId:focus.key.slice(2),pageName:focus.title}) : {}),
     // The system Inbox stores a Russian name; resolve it like everywhere else.
     projectName: projectDisplayName(project, language) || undefined,
   }
@@ -154,22 +181,32 @@ function FrozenBanner() {
 }
 
 function AppShell() {
+  const route=useLocation()
   const { sidebarOpen, setSidebarOpen } = useUIStore()
   const isMobile = useIsMobile()
   const cloud = useIsCloud()
   const solo = useIsSolo()
+  const instanceLoaded = useInstanceStore(s => s.loaded)
   // The dedicated mobile app experience (bottom nav + full-screen chat) is our
   // cloud-only feature. Self-hosted on a phone keeps the regular drawer layout.
   const mobileApp = isMobile && cloud
-  const { open: paletteOpen, setOpen: setPaletteOpen } = useCommandPalette()
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  useEffect(() => {
+    if (isMobile) setSidebarOpen(false)
+  }, [isMobile, setSidebarOpen])
 
-  // On the phone the assistant IS the home screen — open it once when the mobile
-  // app kicks in. Closing it (✕) drops to the dashboard; the bottom nav reopens it.
-  const chatAutoOpened = useRef(false)
   const { currentWorkspaceId } = useWorkspaceStore()
+  const inAssistant = route.pathname === '/assistant'
+  const [assistantRequest,setAssistantRequest]=useState<{workspaceId:string;text:string;draft?:boolean}>()
+  useEffect(()=>{
+    if(!inAssistant || assistantRequest?.workspaceId!==currentWorkspaceId)setAssistantRequest(undefined)
+    if(inAssistant)setAiOpen(false)
+  },[inAssistant,currentWorkspaceId,assistantRequest])
   const navigate = useNavigate()
   const [aiBusy, setAiBusy] = useState(false)
   const [aiOpen, setAiOpen] = useState(false)
+  const openProjectChat=useStudioStore(s=>s.openChat)
+  useEffect(()=>{if(openProjectChat)setAiOpen(false)},[openProjectChat])
   const [aiSidebarWidth, setAiSidebarWidth] = useState(0)
   const [pomodoroOpen, setPomodoroOpen] = useState(false)
   const [aiInitialTemplate, setAiInitialTemplate] = useState<ProjectTemplate | undefined>()
@@ -179,45 +216,47 @@ function AppShell() {
   const [aiInitialGenTasks, setAiInitialGenTasks] = useState<boolean>(false)
   const [aiInitialGenNotes, setAiInitialGenNotes] = useState<boolean>(true)
   const aiContext = useAiContext()
-  const [homeRequest, setHomeRequest] = useState<{ text: string; projectId?: string; projectName?: string; workspaceId?: string }>()
-  useEffect(() => {
-    if (!aiOpen || homeRequest?.workspaceId !== aiContext.workspaceId) setHomeRequest(undefined)
-  }, [aiOpen, aiContext.workspaceId, homeRequest])
-
-  useEffect(() => {
-    if (mobileApp && !chatAutoOpened.current) {
-      chatAutoOpened.current = true
-      setAiOpen(true)
+  const frozen = useBillingStore(s => s.frozen)
+  const [homeRequest, setHomeRequest] = useState<{ text: string; projectResume?: boolean; projectId?: string; projectName?: string; workspaceId?: string }>()
+  function askInProject(text: string, project?: Project, projectResume = false) {
+    if (aiBusy || frozen || (project && project.workspaceId !== aiContext.workspaceId)) return
+    if(!project && currentWorkspaceId){
+      setAssistantRequest({workspaceId:currentWorkspaceId,text})
+      navigate('/assistant')
+      return
     }
-  }, [mobileApp])
-
-  // Ask the server once per session: a freeze may predate this browser tab.
-  // Also backfill the stored user with fields login omits (createdAt) — the
-  // onboarding tour reads it to avoid greeting long-standing accounts.
+    if(project && !project.isSystem && !project.isModule){
+      const token=Date.now().toString(36)
+      useStudioStore.setState({pendingChat:{token,projectId:project.id,text,projectResume}})
+      navigate('/projects/'+project.id+'?item=chat',{state:{chatToken:token}})
+      return
+    }
+    setAiInitialTemplate(undefined)
+    setAiInitialPrompt(undefined)
+    setHomeRequest({ text, projectResume, projectId: project?.id, projectName: project?.name, workspaceId: aiContext.workspaceId })
+    setAiOpen(true)
+  }
   useEffect(() => {
-    authApi.me()
-      .then((me) => {
-        useBillingStore.getState().setFrozen(!!me.frozenAt)
-        useAuthStore.getState().patchUser({ createdAt: me.createdAt, frozenAt: me.frozenAt })
-      })
-      .catch(() => {})
-  }, [])
+    if (!aiOpen || (route.pathname.startsWith('/projects/') && homeRequest && homeRequest.projectId!==route.pathname.split('/')[2]) || homeRequest?.workspaceId !== aiContext.workspaceId) setHomeRequest(undefined)
+  }, [aiOpen, aiContext.workspaceId, homeRequest, route.pathname])
 
   useRealtimeUpdates(currentWorkspaceId)
   useKeyboardShortcuts({ onOpenSearch: () => setPaletteOpen(true) })
   useTaskReminders()
 
-  // Ctrl+Shift+A — toggle AI sidebar
+  // Ctrl+Shift+A opens the assistant in the current scope.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
         e.preventDefault()
-        setAiOpen((v) => !v)
+        const chat=useStudioStore.getState().openChat
+        if(chat)chat()
+        else navigate(inAssistant ? '/' : '/assistant')
       }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [])
+  }, [navigate,inAssistant])
 
   // F1 — open help page
   useEffect(() => {
@@ -236,6 +275,11 @@ function AppShell() {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{ template?: ProjectTemplate; prompt?: string; instructions?: string; templateName?: string; genTasks?: boolean; genNotes?: boolean }>).detail
       setHomeRequest(undefined)
+      if(detail?.prompt && !detail.template && currentWorkspaceId && !route.pathname.startsWith('/projects/')){
+        setAssistantRequest({workspaceId:currentWorkspaceId,text:detail.prompt,draft:true})
+        navigate('/assistant')
+        return
+      }
       if (detail?.template) setAiInitialTemplate(detail.template)
       if (detail?.prompt) setAiInitialPrompt(detail.prompt)
       if (detail?.instructions !== undefined) setAiInitialInstructions(detail.instructions)
@@ -246,41 +290,45 @@ function AppShell() {
     }
     document.addEventListener('ai:open', handler)
     return () => document.removeEventListener('ai:open', handler)
-  }, [])
+  }, [currentWorkspaceId,navigate,route.pathname])
 
   return (
     <div className="flex h-screen overflow-hidden">
       {sidebarOpen && <Sidebar onOpenSearch={() => setPaletteOpen(true)} />}
 
-      <main className="flex-1 flex flex-col min-w-0 overflow-auto" style={{ background: 'var(--bg-app)', paddingBottom: mobileApp ? 'calc(58px + env(safe-area-inset-bottom))' : undefined }}>
+      <main className="sx-workspace flex-1 flex flex-col min-w-0 overflow-auto" style={{ background: 'var(--bg-app)', paddingBottom: mobileApp ? 'calc(58px + env(safe-area-inset-bottom))' : undefined }}>
         <FrozenBanner />
         <RouteErrorBoundary resetKey={location.pathname}>
         <Routes>
-          <Route path="/" element={<DashboardPage aiBusy={aiBusy} key={aiContext.workspaceId} onAsk={(text, project) => {
-            setAiInitialTemplate(undefined)
-            setAiInitialPrompt(undefined)
-            setHomeRequest({ text, projectId: project?.id, projectName: project?.name, workspaceId: aiContext.workspaceId })
-            setAiOpen(true)
-          }} />} />
+          <Route path="/assistant/jobs" element={currentWorkspaceId&&<JobCenter key={currentWorkspaceId} workspaceId={currentWorkspaceId}/>}/>
+          <Route path="/assistant" element={currentWorkspaceId && (
+            <div className="ps-body workspace-assistant flex flex-col min-h-0 flex-1">
+              <AiSidebar conversation={new URLSearchParams(route.search).get('conversation')} key={currentWorkspaceId} embedded open context={{workspaceId:currentWorkspaceId}}
+                homeRequest={assistantRequest?.workspaceId===currentWorkspaceId?assistantRequest:undefined}
+                onClose={()=>navigate('/')}/>
+            </div>
+          )}/>
+          <Route path="/" element={<DashboardPage onSearch={() => setPaletteOpen(true)} aiBusy={aiBusy} key={aiContext.workspaceId} onAsk={askInProject} />} />
           <Route path="/memory" element={<AgentMemoryPage />} />
+          <Route path="/mail" element={<MailPage />} />
           <Route path="/calendar" element={<CalendarPage />} />
 
           {/* Project routes */}
-          <Route path="/projects/:projectId" element={<ProjectPage />} />
-          <Route path="/projects/:projectId/pages" element={<ProjectPage />} />
-          <Route path="/projects/:projectId/tasks" element={<TasksPage />} />
-          <Route path="/projects/:projectId/graph" element={<GraphPage />} />
-          <Route path="/projects/:projectId/calendar" element={<CalendarPage />} />
+          <Route path="/projects/:projectId" element={<ProjectPage onAsk={(text, project, resume=true) => askInProject(text, project, resume)} aiBusy={aiBusy} />} />
+          <Route path="/projects/:projectId/pages" element={<ProjectSection item="pages"><ProjectPage onAsk={(text, project) => askInProject(text, project, true)} aiBusy={aiBusy} /></ProjectSection>} />
+          <Route path="/projects/:projectId/tasks" element={<ProjectSection item="tasks"><TasksPage /></ProjectSection>} />
+          <Route path="/projects/:projectId/graph" element={<ProjectMapRedirect/>} />
+          <Route path="/projects/:projectId/calendar" element={<ProjectSection item="calendar"><CalendarPage /></ProjectSection>} />
           <Route path="/projects/:projectId/budget" element={<BudgetPage />} />
-          <Route path="/projects/:projectId/notes" element={<NotesPage />} />
-          <Route path="/projects/:projectId/sources" element={<ProjectSourcesPage />} />
-          <Route path="/projects/:projectId/memory" element={<ProjectMemoryPage />} />
+          <Route path="/projects/:projectId/notes" element={<ProjectSection item="notes"><NotesPage /></ProjectSection>} />
+          <Route path="/projects/:projectId/sources" element={<ProjectSection item="sources"><ProjectSourcesPage /></ProjectSection>} />
+          <Route path="/projects/:projectId/memory" element={<ProjectSection item="memory"><ProjectMemoryPage /></ProjectSection>} />
           <Route path="/projects/:projectId/overview" element={<ModuleOverviewPage />} />
           <Route path="/projects/:projectId/c/:collectionId" element={<CollectionPage />} />
 
           {/* Global routes */}
           <Route path="/modules" element={<ModulesPage />} />
-          <Route path="/graph" element={<GraphPage />} />
+          <Route path="/graph" element={<Navigate replace to="/canvas?view=3d" />} />
           <Route path="/notes" element={<NotesPage />} />
 
           {/* Page editor */}
@@ -291,7 +339,7 @@ function AppShell() {
           <Route path="/canvas/:canvasId" element={<CanvasPage />} />
 
           {/* Files */}
-          <Route path="/files" element={<FilesPage />} />
+          <Route path="/files" element={<FileManager key={currentWorkspaceId} />} />
 
           {/* Browser */}
           <Route path="/browser" element={<BrowserPage />} />
@@ -303,9 +351,9 @@ function AppShell() {
 
           {/* Settings & Templates */}
           <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/billing" element={<BillingPage />} />
+          <Route path="/billing" element={!instanceLoaded ? null : solo ? <Navigate to="/" replace /> : <BillingPage />} />
           <Route path="/help" element={<HelpPage />} />
-          <Route path="/admin" element={solo ? <Navigate to="/" replace /> : <AdminPage />} />
+          <Route path="/admin" element={!instanceLoaded ? null : solo ? <Navigate to="/" replace /> : <AdminPage />} />
           <Route path="/templates" element={<TemplatesPage />} />
           <Route path="/draw" element={<DrawPage />} />
           <Route path="/draw/:drawId" element={<DrawPage />} />
@@ -322,7 +370,7 @@ function AppShell() {
         onBusyChange={setAiBusy}
         homeRequest={homeRequest?.workspaceId === aiContext.workspaceId ? homeRequest : undefined}
         context={homeRequest && homeRequest.workspaceId === aiContext.workspaceId
-          ? { workspaceId: homeRequest.workspaceId, projectId: homeRequest.projectId, projectName: homeRequest.projectName }
+          ? { ...(homeRequest.projectId===aiContext.projectId?aiContext:{}),workspaceId: homeRequest.workspaceId, projectId: homeRequest.projectId, projectName: homeRequest.projectName }
           : aiContext}
         initialTemplate={aiInitialTemplate}
         initialTemplateName={aiInitialTemplateName}
@@ -336,8 +384,8 @@ function AppShell() {
       {/* Pomodoro timer */}
       {pomodoroOpen && <PomodoroTimer onClose={() => setPomodoroOpen(false)} />}
 
-      {/* AI toggle button — hidden in the mobile app (the bottom nav owns chat). */}
-      <div className={cn('fixed bottom-6 z-50 flex items-center gap-2 transition-[right] duration-300', mobileApp && 'hidden')} style={{ right: `${aiSidebarWidth + 24}px` }}>
+      {/* Keep the timer clear of the chat composer. */}
+      <div className={cn('fixed bottom-6 z-50 flex items-center gap-2 transition-[right] duration-300', (mobileApp||inAssistant||route.pathname==='/files'||route.pathname.startsWith('/canvas')||(openProjectChat && new URLSearchParams(route.search).get('item')==='chat')) && 'hidden')} style={{ right: `${aiSidebarWidth + 24}px` }}>
         <button
           onClick={() => setPomodoroOpen((v) => !v)}
           title="Pomodoro Timer"
@@ -345,32 +393,22 @@ function AppShell() {
         >
           <Timer size={16} />
         </button>
-        {!aiOpen && (
-          <button
-            onClick={() => setAiOpen(true)}
-            title="AI Assistant (Ctrl+Shift+A)"
-            className="flex items-center gap-2 px-4 py-2.5 text-white rounded-full shadow-xl transition-all hover:scale-105 hover:shadow-primary-700/40"
-            style={{ background: 'linear-gradient(135deg, rgb(var(--color-primary-500)) 0%, rgb(var(--color-primary-700)) 100%)', boxShadow: '0 4px 20px rgb(var(--color-primary-500) / 0.35)' }}
-          >
-            <Sparkles size={16} />
-            <span className="text-sm font-medium">AI</span>
-          </button>
-        )}
       </div>
 
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
       <QuickCapture />
       <KeyboardShortcutsOverlay />
-      <OnboardingModal />
+      {!solo && <OnboardingModal />}
 
       {/* Phone bottom navigation (our cloud only) — chat / home / projects. The
           install nudge sits just above it; the chat covers both when open. */}
-      {mobileApp && !aiOpen && <MobileInstallBanner bottomOffset={58} />}
+      {mobileApp && !aiOpen && !inAssistant && <MobileInstallBanner bottomOffset={58} />}
       {mobileApp && (
         <MobileNav
-          chatOpen={aiOpen}
-          onOpenChat={() => setAiOpen(true)}
+          chatOpen={aiOpen||inAssistant}
+          onOpenChat={()=>navigate('/assistant')}
           onOpenProjects={() => setSidebarOpen(true)}
+          onOpenSearch={() => setPaletteOpen(true)}
         />
       )}
     </div>
@@ -378,6 +416,9 @@ function AppShell() {
 }
 
 export default function App() {
+  const solo = useIsSolo()
+  const instanceLoaded = useInstanceStore(s => s.loaded)
+  const needsOwner = useInstanceStore(s => s.needsOwner)
   const { isAuthenticated } = useAuthStore()
 
   // Read the instance kind (cloud vs self-hosted) once at boot — gates the
@@ -389,12 +430,12 @@ export default function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/login" element={
-            isAuthenticated ? <Navigate to="/" replace /> : <LoginPage />
+            isAuthenticated ? <Navigate to="/" replace /> : !instanceLoaded ? null : needsOwner ? <FirstOwner /> : <LoginPage />
           } />
           {/* Invitation links point here. Same screen, but it opens on the
               sign-up form — the visitor has no account yet by definition. */}
           <Route path="/register" element={
-            isAuthenticated ? <Navigate to="/" replace /> : <LoginPage />
+            isAuthenticated ? <Navigate to="/" replace /> : !instanceLoaded ? null : needsOwner ? <FirstOwner /> : <LoginPage />
           } />
           <Route path="/forgot-password" element={
             isAuthenticated ? <Navigate to="/" replace /> : <ForgotPasswordPage />
@@ -406,10 +447,10 @@ export default function App() {
           {/* Public shared pages — no auth */}
           <Route path="/p/:token" element={<PublicPagePage />} />
           {/* Public checkout — no auth (buyer needs only an email) */}
-          <Route path="/buy" element={<BuyPage />} />
+          <Route path="/buy" element={!instanceLoaded ? null : solo ? <Navigate to="/" replace /> : <BuyPage />} />
           <Route path="/*" element={
             <ProtectedRoute>
-              <AppShell />
+              <SetupGate><AppShell /></SetupGate>
             </ProtectedRoute>
           } />
         </Routes>

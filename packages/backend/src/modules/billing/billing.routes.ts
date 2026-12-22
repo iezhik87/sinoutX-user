@@ -12,6 +12,7 @@ import { toMicroUsd, fromMicroUsd, MODEL_PRICES, margin } from '../../lib/pricin
 import { getManagedAi } from '../../lib/managed.js'
 import { effectivePlan, effectiveStorageMb, getPlanLimits } from '../../lib/plans.js'
 import { monthlyBill } from '../../lib/subscription.js'
+import { isSoloEdition } from '../../lib/edition.js'
 import { isBillingEnabled } from '../../lib/billingMode.js'
 
 
@@ -138,7 +139,7 @@ export async function billingRoutes(app: FastifyInstance, prisma: PrismaClient) 
     const userId = req.authUser!.id
     // Write off unpaid invoices older than the window first, so the history the
     // user is about to read is already free of a stale "pending".
-    await expireStalePendingTopups(prisma).catch(() => 0)
+    if (!isSoloEdition()) await expireStalePendingTopups(prisma).catch(() => 0)
     const [user, tx, spent] = await Promise.all([
       prisma.user.findUnique({ where: { id: userId }, select: { balanceMicroUsd: true, monthlyCapMicroUsd: true, nextChargeAt: true } }),
       prisma.walletTransaction.findMany({

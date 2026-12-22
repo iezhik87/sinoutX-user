@@ -1,3 +1,4 @@
+import {workspaceSearchRoutes} from './workspace-search.js'
 import { FastifyInstance } from 'fastify'
 import { PrismaClient } from '@prisma/client'
 import { SearchService } from './search.service.js'
@@ -17,6 +18,7 @@ const searchQuerySchema = z.object({
 
 export async function searchRoutes(fastify: FastifyInstance, prisma: PrismaClient) {
   const service = new SearchService(prisma)
+  workspaceSearchRoutes(fastify,prisma)
 
   // GET /search?q=...&workspaceId=...&projectId=...&types=page,task
   fastify.get('/search', async (req, reply) => {

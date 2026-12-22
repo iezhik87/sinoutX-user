@@ -1,3 +1,4 @@
+import {materialProject} from '../../lib/material-scope.js'
 import { PrismaClient, Prisma } from '@prisma/client'
 import { CreatePageInput, UpdatePageInput } from './page.schema.js'
 
@@ -49,9 +50,9 @@ export class PageService {
   async getTree(projectId: string): Promise<PageTreeNode[]> {
     const [pages, attachments] = await Promise.all([
       this.prisma.page.findMany({
-        where: { projectId, isDeleted: false },
+        where: { projectId, project:materialProject(), isDeleted: false, isMemory:false },
         orderBy: { position: 'asc' },
-        select: { id: true, title: true, icon: true, position: true, type: true, parentPageId: true, isMemory: true },
+        select: { id: true, title: true, icon: true, position: true, type: true, parentPageId: true, isMemory: true, updatedAt: true },
       }),
       this.prisma.attachment.findMany({
         where: { projectId, pageId: { not: null } },
@@ -108,6 +109,9 @@ export class PageService {
   }
 
   async create(data: CreatePageInput) {
+    if (data.parentPageId && !await this.prisma.page.findFirst({
+      where: {id:data.parentPageId, projectId:data.projectId, isDeleted:false}, select:{id:true}
+    })) throw Object.assign(new Error('Invalid parent'), {statusCode:400})
     const lastPage = await this.prisma.page.findFirst({
       where: { projectId: data.projectId, parentPageId: data.parentPageId ?? null },
       orderBy: { position: 'desc' },
@@ -155,6 +159,25 @@ export class PageService {
       : { disconnect: true }
     if (data.position !== undefined) updateData.position = data.position
 
+    if (data.parentPageId !== undefined) {
+      return this.prisma.$transaction(async tx => {
+        const page = await tx.page.findUniqueOrThrow({ where: { id, isDeleted: false }, select: { projectId: true } })
+        await tx.$queryRaw`SELECT id FROM projects WHERE id = ${page.projectId} FOR UPDATE`
+        const seen = new Set([id])
+        let parent = data.parentPageId
+        while (parent) {
+          if (seen.has(parent)) throw Object.assign(new Error('Page cycle'), {statusCode:409})
+          seen.add(parent)
+          const row: {parentPageId:string|null}|null = await tx.page.findFirst({
+            where: {id: parent, projectId: page.projectId, isDeleted:false}, select:{parentPageId:true}
+          })
+          if (!row) throw Object.assign(new Error('Invalid parent'), {statusCode:400})
+          parent = row.parentPageId
+        }
+        return tx.page.update({ where: {id, isDeleted:false,
+          updatedAt: data.expectedUpdatedAt ? new Date(data.expectedUpdatedAt) : undefined}, data:updateData })
+      })
+    }
     if (!data.expectedUpdatedAt) return this.prisma.page.update({ where: { id }, data: updateData })
     try {
       return await this.prisma.page.update({
@@ -192,16 +215,40 @@ export class PageService {
 
   /** Мягкое удаление */
   async delete(id: string) {
-    // Помечаем страницу и всех потомков как удалённые
+    // A previous deletion nested in this folder keeps its own recovery group.
     await this.prisma.$executeRaw`
       WITH RECURSIVE descendants AS (
-        SELECT id FROM pages WHERE id = ${id}
-        UNION ALL
-        SELECT p.id FROM pages p
-        INNER JOIN descendants d ON p.parent_page_id = d.id
+        SELECT id, project_id FROM pages WHERE id = ${id} AND NOT is_deleted
+        UNION
+        SELECT p.id, p.project_id FROM pages p
+        JOIN descendants d ON p.parent_page_id = d.id AND d.project_id = p.project_id
+        WHERE NOT p.is_deleted
       )
-      UPDATE pages SET is_deleted = true WHERE id IN (SELECT id FROM descendants)
+      UPDATE pages SET is_deleted = true, deletion_root = ${id}, deleted_at = CURRENT_TIMESTAMP AT TIME ZONE 'UTC',
+        is_public = false, public_token = NULL
+      WHERE id IN (SELECT id FROM descendants) AND NOT is_deleted
     `
+  }
+
+  async trash(projectId:string) {
+    return this.prisma.page.findMany({
+      where:{projectId,isDeleted:true,isMemory:false,deletionRoot:{equals:this.prisma.page.fields.id},
+        deletedAt:{gte:new Date(Date.now()-30*86400000)}},
+      select:{id:true,title:true,deletedAt:true},orderBy:{deletedAt:'desc'},
+    })
+  }
+
+  async restore(projectId:string,id:string) {
+    return this.prisma.$transaction(async tx=>{
+      const root=await tx.page.findFirst({where:{projectId,id,isDeleted:true,isMemory:false,deletionRoot:id,
+        deletedAt:{gte:new Date(Date.now()-30*86400000)}},select:{parentPageId:true,deletedAt:true}})
+      if(!root)return false
+      const parent=root.parentPageId&&await tx.page.findFirst({where:{projectId,id:root.parentPageId,isDeleted:false,isMemory:false},select:{id:true}})
+      if(root.parentPageId&&!parent)await tx.page.update({where:{id,projectId},data:{parentPageId:null}})
+      const restored=await tx.page.updateMany({where:{projectId,isDeleted:true,deletionRoot:id,deletedAt:root.deletedAt},
+        data:{isDeleted:false,deletionRoot:null,deletedAt:null}})
+      return restored.count>0
+    },{isolationLevel:'Serializable'})
   }
 
   async reorder(projectId: string, parentPageId: string | null, ids: string[]) {

@@ -1,3 +1,5 @@
+import { LanguageProviderConnect } from '@/components/settings/LanguageProviderConnect'
+import { WorkspaceSettingsLinks } from '@/components/settings/WorkspaceSettings'
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from '@/stores/toastStore'
@@ -10,7 +12,7 @@ import {
   Bot, Trash2, Download, Upload, Loader2, Plus, Check, X,
   MessageCircle, Phone, Hash, Webhook, Key, Eye, EyeOff, Copy, DatabaseBackup,
   Cpu, ToggleLeft, ToggleRight, Settings2, Search, ScanText,
-  Moon, Sun, Leaf, ImagePlus, Coffee, Sunrise, ShieldCheck, HelpCircle,
+  Moon, Sun, Leaf, Sparkles, ImagePlus, Coffee, Sunrise, ShieldCheck, HelpCircle,
   FileInput, FolderOpen, ArrowRight, AlertCircle, CheckCircle2, Users,
 } from 'lucide-react'
 import { integrationApi, backupApi, aiSettingsApi, searchApi, importApi, projectApi, twoFactorApi, moduleApi, type ImportResult, type IntegrationType, type Integration, type AIProvider, type ImageProvider, type AISettings, type AISettingsPatch, type EmbeddingProvider, type ToolMeta, walletApi, type Wallet } from '@/api/client'
@@ -23,7 +25,7 @@ import { useLanguageStore } from '@/stores/languageStore'
 import { useThemeStore } from '@/stores/themeStore'
 import { useAccentStore, ACCENT_SWATCHES, ACCENT_LABELS, type AccentPreset } from '@/stores/accentStore'
 import { useT } from '@/i18n/useT'
-import type { Language } from '@/i18n/translations'
+import { languages, languageRegistry } from '@/i18n/translations'
 import { getDateLocale } from '@/i18n/dateLocale'
 import { Header } from '@/components/layout/Header'
 import { cn } from '@/lib/utils'
@@ -174,13 +176,11 @@ function GeneralTab() {
   const { theme, setTheme } = useThemeStore()
   const { accent, setAccent } = useAccentStore()
 
-  const LANG_OPTIONS: { value: Language; label: string; flag: string }[] = [
-    { value: 'be', label: 'Беларуская', flag: '🇧🇾' },
-    { value: 'en', label: 'English', flag: '🇬🇧' },
-    { value: 'ru', label: 'Русский', flag: '🇷🇺' },
-  ]
+  const LANG_OPTIONS = languages.map(value => ({ value, ...languageRegistry[value] }))
 
   const THEME_OPTIONS = [
+    { value: 'aurora' as const, label: t.sidebar.themes.aurora },
+    { value: 'aurora-light' as const, label: t.sidebar.themes['aurora-light'] },
     { value: 'dark' as const, label: t.sidebar.themes.dark },
     { value: 'light' as const, label: t.sidebar.themes.light },
     { value: 'glass' as const, label: t.sidebar.themes.glass },
@@ -191,6 +191,7 @@ function GeneralTab() {
 
   return (
     <div className="max-w-lg space-y-8">
+      <WorkspaceSettingsLinks/>
       <div>
         <h2 className="text-base font-semibold text-slate-200 mb-1">{t.settings.general.title}</h2>
       </div>
@@ -224,7 +225,7 @@ function GeneralTab() {
       {/* Theme */}
       <div className="space-y-3">
         <label className="text-sm font-medium text-slate-300">{t.settings.general.theme}</label>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           {THEME_OPTIONS.map((opt) => (
             <button
               key={opt.value}
@@ -236,6 +237,8 @@ function GeneralTab() {
                   : 'border-slate-700 text-slate-400 hover:border-slate-600 hover:text-slate-200',
               )}
             >
+              {opt.value === 'aurora' && <Sparkles size={14} />}
+              {opt.value === 'aurora-light' && <Sunrise size={14} />}
               {opt.value === 'dark' && <Moon size={14} />}
               {opt.value === 'light' && <Sun size={14} />}
               {opt.value === 'glass' && <Leaf size={14} />}
@@ -773,7 +776,6 @@ const USER_EMBED_PROVIDERS = ['local', 'openai', 'openrouter', 'mistral', 'toget
 // A chat /models listing has no embedding models; OpenRouter proxies OpenAI's
 // under the `openai/` prefix, which is why the bare name is not findable there.
 
-const ALL_PROVIDERS: AIProvider[] = ['anthropic', 'openai', 'openrouter', 'groq', 'mistral', 'google', 'xai', 'together', 'perplexity', 'deepseek', 'ollama', 'custom']
 
 
 function AIAssistantTab({ workspaceId }: { workspaceId: string }) {
@@ -862,12 +864,6 @@ function AIAssistantTab({ workspaceId }: { workspaceId: string }) {
     await aiSettingsApi.update(workspaceId, patch)
     await queryClient.invalidateQueries({ queryKey: ['ai-settings', workspaceId] })
     queryClient.invalidateQueries({ queryKey: ['ai-models'] })
-  }
-  const langCurrent = {
-    hasKey: !!serverSettings?.providers?.[provider]?.apiKey,
-    provider: serverSettings?.provider && serverSettings.provider !== 'sinoutx' ? serverSettings.provider : undefined,
-    model: serverSettings?.providers?.[provider]?.model,
-    baseUrl: serverSettings?.providers?.[provider]?.baseUrl,
   }
   const imgCurrent = {
     hasKey: !!serverSettings?.imageGeneration?.apiKey,
@@ -1054,8 +1050,8 @@ function AIAssistantTab({ workspaceId }: { workspaceId: string }) {
       {!managedMode && (
       <div className="flex gap-1 p-1 bg-slate-800/60 rounded-xl border border-slate-700/50 w-fit">
         {([
-          { id: 'language', icon: <Bot size={13} />, label: isRu ? 'Языковая модель' : 'Language Model' },
-          { id: 'image',    icon: <ImagePlus size={13} />, label: isRu ? 'Изображение' : 'Image' },
+          { id: 'language', icon: <Bot size={13} />, label: t.modelLabels.model },
+          { id: 'image',    icon: <ImagePlus size={13} />, label: t.modelLabels.image },
           { id: 'embeddings', icon: <Cpu size={13} />, label: language === 'en' ? 'Embeddings' : language === 'be' ? 'Эмбеддынгі' : 'Эмбеддинги' },
           { id: 'vision', icon: <ScanText size={13} />, label: language === 'en' ? 'Recognition' : language === 'be' ? 'Распазнаванне' : 'Распознавание' },
         ] as { id: 'language' | 'image' | 'audio' | 'embeddings' | 'vision'; icon: React.ReactNode; label: string }[]).map((tab) => (
@@ -1080,7 +1076,7 @@ function AIAssistantTab({ workspaceId }: { workspaceId: string }) {
       {/* Embeddings — semantic memory. Same Connect flow as the LLM. */}
       {!managedMode && aiSubTab === 'embeddings' && (
         <ProviderConnect
-          title={isRu ? 'Эмбеддинги (память по смыслу)' : 'Embeddings (semantic memory)'}
+          title={t.modelLabels.embeddings}
           providers={USER_EMBED_PROVIDERS}
           keyless={(pv) => pv === 'local'}
           current={embCurrent}
@@ -1106,15 +1102,7 @@ function AIAssistantTab({ workspaceId }: { workspaceId: string }) {
 
       {/* Language model — BYOK. Managed mode hides this entirely (handled above). */}
       {!managedMode && aiSubTab === 'language' && (
-        <ProviderConnect
-          title={t.settings.ai.languageModel}
-          providers={ALL_PROVIDERS as unknown as string[]}
-          current={langCurrent}
-          keyless={(pv) => pv === 'ollama'}
-          listModels={(x) => aiSettingsApi.testConnection({ provider: x.provider as AIProvider, apiKey: x.apiKey, baseUrl: x.baseUrl }, workspaceId).then((r) => ({ ok: r.ok, error: r.error, models: r.models }))}
-          save={(x) => saveSlot({ provider: x.provider as AIProvider, providerConfig: { provider: x.provider as AIProvider, apiKey: x.apiKey, model: x.model, baseUrl: x.baseUrl } })}
-          reset={() => saveSlot({ resetProvider: (serverSettings?.provider ?? 'anthropic') as AIProvider })}
-        />
+        <LanguageProviderConnect workspaceId={workspaceId} provider={provider} serverSettings={serverSettings} saveSlot={saveSlot} />
       )}
 
       {/* ── Image Generation ──────────────────────────────────── */}
@@ -1324,7 +1312,7 @@ function AIAssistantTab({ workspaceId }: { workspaceId: string }) {
                         <div key={tool.name} className="flex items-center justify-between py-1.5 px-2 rounded-lg hover:bg-slate-800/50">
                           <div className="flex-1 min-w-0">
                             <span className="text-xs font-mono text-slate-300">{getToolName(tool.name)}</span>
-                            <span className="text-xs text-slate-500 ml-2">{!isRu && !isBe ? tool.description_en : tool.description}</span>
+                            <span className="text-xs text-slate-500 ml-2">{isBe ? tool.description_be ?? tool.description : isRu ? tool.description : tool.description_en}</span>
                           </div>
                           <button onClick={() => toggleTool(tool.name)} className="ml-2 flex-shrink-0">
                             {enabled ? <ToggleRight size={20} className="text-primary-400" /> : <ToggleLeft size={20} className="text-slate-600" />}

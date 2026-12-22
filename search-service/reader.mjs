@@ -96,10 +96,10 @@ export async function readPage(rawUrl, { signal, resolve, request = requestPubli
       return end >= 0 && close > end ? html.slice(end + 1, close) : ''
     }
     const title = text(inner('title'))
-    const main = inner('article') || inner('main') || html
-    const content = /html/i.test(response.type) ? text(main) : html.trim()
+    const main = inner('main') || inner('article') || html
+    const content = /html/i.test(response.type) ? text(main, true) : html.trim()
     if (!content) throw new ProviderError('empty_content')
-    if (content.length < 4000 && /verify you are human|проверка.{0,10}робот|checking your browser/i.test(content)) throw new ProviderError('blocked', response.status)
+    if (content.length < 4000 && /verify you are human|проверка.{0,10}робот|checking your browser|подтвердите.{0,20}не робот|just a moment\.\.\./i.test(title + ' ' + content)) throw new ProviderError('blocked', response.status)
     return { url: target.url.href, title: title.slice(0, 300), ...excerpt(content, query), format: /html/i.test(response.type) ? 'html' : 'text', readStatus: 'ok', fetchedAt: new Date().toISOString() }
   }
   throw new ProviderError('too_many_redirects')

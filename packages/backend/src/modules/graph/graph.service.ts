@@ -1,3 +1,4 @@
+import {materialProject} from '../../lib/material-scope.js'
 import { PrismaClient, Prisma } from '@prisma/client'
 
 export interface GraphNode {
@@ -45,17 +46,16 @@ export class GraphService {
   constructor(private prisma: PrismaClient) {}
 
   /** Граф для всего workspace или конкретного проекта */
-  async getGraph(opts: { workspaceId: string; projectId?: string }): Promise<GraphData> {
+  async getGraph(opts: { workspaceId: string; projectId?: string; includeFiles?: boolean }): Promise<GraphData> {
     const { workspaceId, projectId } = opts
+    const project = materialProject(workspaceId)
 
     // ── 1. Загружаем страницы ─────────────────────────────────────────────────
     const pages = await this.prisma.page.findMany({
       where: {
         isDeleted: false,
         isMemory: false,
-        ...(projectId
-          ? { projectId }
-          : { project: { workspaceId } }),
+        projectId, project,
       },
       select: {
         id: true, title: true, icon: true, type: true,
@@ -69,7 +69,7 @@ export class GraphService {
     const allTasks = await this.prisma.task.findMany({
       where: {
         isDeleted: false,
-        ...(projectId ? { projectId } : { project: { workspaceId } }),
+        projectId, project,
       },
       select: {
         id: true, title: true, projectId: true,
@@ -81,23 +81,28 @@ export class GraphService {
     const notes = await this.prisma.note.findMany({
       where: {
         workspaceId,
-        ...(projectId ? { projectId } : {}),
+        projectId, OR: [{ projectId: null }, { project }],
       },
       select: { id: true, content: true, projectId: true, pinned: true },
     })
 
-    // Также явные page-to-page ссылки из Link (DEPENDS_ON / BLOCKS / RELATED)
+    const files = opts.includeFiles ? await this.prisma.attachment.findMany({
+      where: { workspaceId, projectId, project },
+      select: { id: true, filename: true, projectId: true, pageId: true, mimeType: true, size: true },
+    }) : []
+
+    // Include references extracted from document links as well as manual links.
     const explicitLinks = await this.prisma.link.findMany({
       where: {
         workspaceId,
         sourceType: 'page',
         targetType: 'page',
-        linkType: { in: ['DEPENDS_ON', 'BLOCKS', 'RELATED'] },
+        linkType: { in: ['DEPENDS_ON', 'BLOCKS', 'RELATED', 'REFERENCE', 'EMBED'] },
       },
     })
     // Оставляем только те, чьи ноды есть в графе
     const filteredExplicit = explicitLinks.filter(
-      (l) => pageIdSet.has(l.sourceId) && pageIdSet.has(l.targetId),
+      (l) => l.sourceId !== l.targetId && pageIdSet.has(l.sourceId) && pageIdSet.has(l.targetId),
     )
 
     // ── 4. Собираем ноды ──────────────────────────────────────────────────────
@@ -117,10 +122,14 @@ export class GraphService {
         projectId: t.projectId,
         data: { status: t.status, priority: t.priority, pageId: t.pageId },
       })),
+      ...files.map(file => ({
+        id: file.id, type: 'attachment' as const, projectId: file.projectId!,
+        label: file.filename, data: { mimeType: file.mimeType, size: file.size },
+      })),
       ...notes.map((n) => ({
         id: n.id,
         type: 'note' as const,
-        label: extractNoteTitle(n.content) || 'Заметка',
+        label: extractNoteTitle(n.content),
         projectId: n.projectId ?? undefined,
         data: { pinned: n.pinned },
       })),
@@ -157,7 +166,13 @@ export class GraphService {
       }
     }
 
-    // Явные page-to-page связи (DEPENDS_ON / BLOCKS / RELATED)
+    for (const file of files) {
+      if (file.pageId && pageIdSet.has(file.pageId)) edges.push({
+        id: 'attachment-' + file.id, source: file.pageId, target: file.id,
+        sourceType: 'page', targetType: 'attachment', linkType: 'EMBED',
+      })
+    }
+
     for (const link of filteredExplicit) {
       edges.push({
         id: link.id,
@@ -256,7 +271,7 @@ export class GraphService {
     if (!project) return
 
     const refs: Array<{ entityType: string; entityId: string }> = []
-    const PAGE_LINK_RE = /\/pages\/([a-z0-9]+)$/i
+    const PAGE_LINK_RE = /(?:\/pages\/|\/projects\/[a-z0-9]+\?item=p-)([a-z0-9]+)(?=[?#&]|$)/i
     function walk(node: Record<string, unknown>) {
       if (node.type === 'entityRef' && node.attrs) {
         const attrs = node.attrs as Record<string, unknown>
@@ -293,7 +308,12 @@ export class GraphService {
       await this.prisma.link.deleteMany({ where: { id: { in: toDelete.map((l) => l.id) } } })
     }
 
-    const toCreate = refs.filter((r) => !existingSet.has(`${r.entityType}:${r.entityId}`))
+    const toCreate = refs.filter(r => {
+      const key = r.entityType + ':' + r.entityId
+      if (existingSet.has(key)) return false
+      existingSet.add(key)
+      return true
+    })
     for (const ref of toCreate) {
       await this.prisma.link.create({
         data: {

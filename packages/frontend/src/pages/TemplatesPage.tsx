@@ -1285,7 +1285,6 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
   const navigate = useNavigate()
   const t = useT()
   const { language } = useLanguageStore()
-  const isRu = language !== 'en'
 
   const [pageSettings, setPageSettings] = useState<PageTemplateSettings>(() => loadPageSettings(workspaceId))
 
@@ -1313,7 +1312,7 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
     mutationFn: (id: string) => templateApi.deletePageTemplate(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['page-templates'] })
-      toast.success(isRu ? 'Шаблон удалён' : 'Template deleted')
+      toast.success(t.templateLabels.deleted)
     },
   })
 
@@ -1323,7 +1322,7 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['page-templates'] })
       setEditTarget(null)
-      toast.success(isRu ? 'Шаблон обновлён' : 'Template updated')
+      toast.success(t.templateLabels.updated)
     },
   })
 
@@ -1413,7 +1412,6 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
     <div className="max-w-5xl">
       {/* ── Builtin templates ─────────────────────────────────────── */}
       <BuiltinTemplatesSection
-        isRu={isRu}
         activeCategory={activeCategory}
         setActiveCategory={setActiveCategory}
         search={builtinSearch}
@@ -1436,7 +1434,7 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
       {/* Hidden builtin restore */}
       {hiddenBuiltins.length > 0 && (
         <div className="mt-4 mb-2">
-          <p className="text-xs text-slate-600 mb-2">{language === 'en' ? 'Hidden built-ins:' : 'Скрытые встроенные:'}</p>
+          <p className="text-xs text-slate-600 mb-2">{t.templateLabels.hidden}</p>
           <div className="flex flex-wrap gap-2">
             {hiddenBuiltins.map((tmpl) => (
               <button
@@ -1457,14 +1455,14 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
       <div className="mt-10">
         <div className="flex items-center justify-between mb-4">
           <h3 className="text-sm font-semibold text-slate-300">
-            {isRu ? 'Мои шаблоны' : 'My Templates'}
+            {t.templateLabels.mine}
           </h3>
           <button
             onClick={() => { setSelectedProjectId(currentProjectId ?? projects[0]?.id ?? ''); setShowCreateModal(true) }}
             className="btn-ghost text-xs flex items-center gap-1.5 text-primary-400"
           >
             <Plus size={13} />
-            {isRu ? 'Новый шаблон' : 'New template'}
+            {t.templateLabels.create}
           </button>
         </div>
         {isLoading ? (
@@ -1492,14 +1490,14 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
                   <button
                     onClick={() => navigate(`/pages/${tmpl.id}`)}
                     className="p-1 rounded text-slate-600 hover:text-slate-300 hover:bg-slate-800 transition-colors"
-                    title={isRu ? 'Редактировать содержимое' : 'Edit content'}
+                    title={t.templateLabels.edit}
                   >
                     <Pencil size={11} />
                   </button>
                   <button
                     onClick={() => setEditTarget(tmpl)}
                     className="p-1 rounded text-slate-600 hover:text-slate-300 hover:bg-slate-800 transition-colors"
-                    title={isRu ? 'Переименовать' : 'Rename'}
+                    title={t.templateLabels.rename}
                   >
                     <FileText size={11} />
                   </button>
@@ -1543,13 +1541,13 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
               </select>
               {selectedProjectId === '__new__' && (
                 <div className="mt-2">
-                  <label className="text-xs text-slate-400 block mb-1">{isRu ? 'Название нового проекта' : 'New project name'}</label>
+                  <label className="text-xs text-slate-400 block mb-1">{t.templateLabels.project}</label>
                   <input
                     autoFocus
                     type="text"
                     value={newProjectName}
                     onChange={(e) => setNewProjectName(e.target.value)}
-                    placeholder={isRu ? 'Введите название' : 'Enter project name'}
+                    placeholder={t.templateLabels.enter}
                     className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-primary-500"
                   />
                 </div>
@@ -1568,27 +1566,23 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
 
       {/* ── Create new template modal ──────────────────────────────── */}
       {showCreateModal && (
-        <Modal open onClose={() => setShowCreateModal(false)} title={isRu ? 'Новый шаблон страницы' : 'New Page Template'}>
+        <Modal open onClose={() => setShowCreateModal(false)} title={t.templateLabels.newPage}>
           <PageTemplateFormModal
-            isRu={isRu}
             projects={projects}
             defaultProjectId={selectedProjectId}
             isPending={createMut.isPending}
             onSave={({ name, projectId }) => createMut.mutate({ name, projectId })}
             onClose={() => setShowCreateModal(false)}
-            saveLabel={isRu ? 'Создать и открыть' : 'Create & open'}
-            hint={isRu
-              ? 'Шаблон откроется в редакторе — наполните его содержимым и закройте. Он будет доступен в этом списке.'
-              : 'The template will open in the editor — fill it with content and close. It will be available in this list.'}
+            saveLabel={t.templateLabels.open}
+            hint={t.templateLabels.hint}
           />
         </Modal>
       )}
 
       {/* ── Rename saved template modal ────────────────────────────── */}
       {editTarget && (
-        <Modal open onClose={() => setEditTarget(null)} title={isRu ? 'Переименовать шаблон' : 'Rename Template'}>
+        <Modal open onClose={() => setEditTarget(null)} title={t.templateLabels.renameTemplate}>
           <PageTemplateFormModal
-            isRu={isRu}
             projects={projects}
             defaultProjectId={editTarget.project.id}
             defaultName={editTarget.title}
@@ -1607,7 +1601,6 @@ function PageTemplatesTab({ workspaceId }: { workspaceId: string }) {
 // ─── Reusable page template form ──────────────────────────────────────────────
 
 function PageTemplateFormModal({
-  isRu,
   projects,
   defaultProjectId,
   defaultName = '',
@@ -1618,7 +1611,6 @@ function PageTemplateFormModal({
   onSave,
   onClose,
 }: {
-  isRu: boolean
   projects: { id: string; name: string }[]
   defaultProjectId: string
   defaultName?: string
@@ -1643,7 +1635,7 @@ function PageTemplateFormModal({
           type="text"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder={isRu ? 'Название шаблона...' : 'Template name...'}
+          placeholder={t.templateLabels.name}
           className="w-full bg-surface-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100 focus:outline-none focus:ring-2 focus:ring-primary-500"
         />
       </div>
@@ -1677,7 +1669,6 @@ function PageTemplateFormModal({
 type BuiltinTmpl = { id: string; icon: string; category: string; content: Record<string, unknown>; ru: { name: string; desc: string }; en: { name: string; desc: string } }
 
 function BuiltinTemplatesSection({
-  isRu,
   activeCategory,
   setActiveCategory,
   search,
@@ -1688,7 +1679,6 @@ function BuiltinTemplatesSection({
   onToggleHide,
   onEditCopy,
 }: {
-  isRu: boolean
   activeCategory: string
   setActiveCategory: (c: string) => void
   search: string
@@ -1723,12 +1713,13 @@ function BuiltinTemplatesSection({
     }
   }
 
-  const allLabel = isRu ? 'Все' : 'All'
+  const t = useT()
+  const allLabel = t.templateLabels.all
 
   return (
     <div>
       <h3 className="text-sm font-semibold text-slate-300 mb-3">
-        {isRu ? 'Встроенные шаблоны' : 'Built-in Templates'}
+        {t.templateLabels.builtIn}
         <span className="ml-2 text-xs text-slate-600 font-normal">({visible.length})</span>
       </h3>
 
@@ -1738,7 +1729,7 @@ function BuiltinTemplatesSection({
         <input
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder={isRu ? 'Поиск шаблона...' : 'Search templates...'}
+          placeholder={t.templateLabels.search}
           className="w-full bg-surface-900 border border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-primary-500"
         />
       </div>
@@ -1781,14 +1772,14 @@ function BuiltinTemplatesSection({
                 onClick={(e) => handleEditCopy(e, tmpl)}
                 disabled={copyingId === tmpl.id}
                 className="p-1 rounded text-slate-600 hover:text-slate-300 hover:bg-slate-800 transition-colors"
-                title={isRu ? 'Редактировать копию' : 'Edit a copy'}
+                title={t.templateLabels.copy}
               >
                 {copyingId === tmpl.id ? <Loader2 size={11} className="animate-spin" /> : <Pencil size={11} />}
               </button>
               <button
                 onClick={(e) => { e.stopPropagation(); onToggleHide(tmpl.id) }}
                 className="p-1 rounded text-slate-700 hover:text-slate-400 hover:bg-slate-800 transition-colors"
-                title={isRu ? 'Скрыть' : 'Hide'}
+                title={t.templateLabels.hide}
               >
                 <EyeOff size={11} />
               </button>

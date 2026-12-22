@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import type { PrismaClient } from '@prisma/client'
 import archiver from 'archiver'
 import { randomUUID } from 'crypto'
-import { minio, BUCKET, uploadFile } from '../../lib/storage.js'
+import { readStoredFile, uploadFile } from '../../lib/storage.js'
 import { denyIfNotMember, getProjectWorkspaceId } from '../../lib/requireAccess.js'
 import { tipTapToDocxBuffer } from './docx-export.js'
 import { tipTapToPdfBuffer } from './pdf-export.js'
@@ -432,7 +432,7 @@ export async function exportRoutes(app: FastifyInstance, prisma: PrismaClient) {
     // Вложения — скачиваем из MinIO
     for (const att of p.attachments) {
       try {
-        const stream = await minio.getObject(BUCKET, att.storagePath)
+        const stream = await readStoredFile(att.storagePath)
         archive.append(stream, { name: `${projectFolder}/files/${att.filename}` })
       } catch {
         // Если файл не найден — пропускаем

@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { api } from '@/api/client'
 
 type SinoutXEvent =
+  | { type:'file.updated'; workspaceId:string; fileId:string }
   | { type: 'event.updated'; workspaceId: string; projectId: string; eventId: string }
   | { type: 'connected'; workspaceId: string }
   | { type: 'page.updated' | 'page.created' | 'page.deleted'; workspaceId: string; projectId: string; pageId: string }
@@ -26,6 +27,7 @@ export function useRealtimeUpdates(workspaceId: string | null) {
     if (!workspaceId) return
 
     let destroyed = false
+    let reconnecting = false
 
     function connect() {
       if (destroyed) return
@@ -46,6 +48,7 @@ export function useRealtimeUpdates(workspaceId: string | null) {
 
       ws.onclose = () => {
         if (destroyed) return
+        reconnecting = true
         // Reconnect after 3 seconds
         reconnectTimer.current = setTimeout(connect, 3000)
       }
@@ -56,10 +59,31 @@ export function useRealtimeUpdates(workspaceId: string | null) {
     }
 
     function handleEvent(event: SinoutXEvent) {
+      if(destroyed||event.workspaceId!==workspaceId)return
+      if(event.type!=='connected'&&event.type!=='canvas.updated'){
+        void qc.invalidateQueries({queryKey:['board-items']})
+        if(event.type!=='event.updated')void qc.invalidateQueries({queryKey:['graph',workspaceId]})
+      }
       switch (event.type) {
+        case 'connected':
+          // Pub/sub has no replay. Catch up after reconnect, including reminders.
+          if(reconnecting){
+            reconnecting=false
+            for(const key of ['calendar-agenda','tasks-calendar','tasks','events','upcoming-events','dashboard-stats','dashboard-tasks',
+              'graph','board-items','map-preview','pages','attachments','notes','projects'])
+              void qc.invalidateQueries({queryKey:[key]})
+          }
+          break
+        case 'file.updated':
+          void qc.invalidateQueries({queryKey:['attachments']})
+          void qc.invalidateQueries({queryKey:['pages','tree']})
+          void qc.invalidateQueries({queryKey:['map-preview',workspaceId,'file',event.fileId]})
+          break
         case 'page.created':
         case 'page.updated':
         case 'page.deleted':
+          void qc.invalidateQueries({queryKey:['map-preview',workspaceId,'page',event.pageId]})
+          void qc.invalidateQueries({queryKey:['attachments','file-index',workspaceId]})
           qc.invalidateQueries({ queryKey: ['recent-pages'] })
           qc.invalidateQueries({ queryKey: ['dashboard-stats'] })
           qc.invalidateQueries({ queryKey: ['page', event.pageId] })
